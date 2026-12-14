@@ -37,4 +37,6 @@ Lightweight, controller-friendly (**Steam Input safe**), hybrid AI desktop overl
 ---
 
 ## Checksum (SHA-256)
-*(Paste contents of `SHA256SUMS.txt` here before publishing)*
+```text
+be314894a6581f6840a655e7a2245aa946002af0877c07a8cceb41b6245dd015  PoE2-AI-Advisor-v1.0.0-win64.zip
+```
