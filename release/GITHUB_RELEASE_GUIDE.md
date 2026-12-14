@@ -1,4 +1,4 @@
-# Guida Pubblicazione su GitHub — PoE2 AI-Advisor
+# Guida Pubblicazione su GitHub — PoE2 AI-Overlay
 
 Segui questi step in ordine per pubblicare il progetto su GitHub in modo pulito, sicuro (senza esporre la tua `GEMINI_API_KEY` né i tuoi profili personali) e con una Release Windows pronta al download.
 
@@ -64,9 +64,9 @@ Esegui lo script automatico incluso in questa cartella:
 
 Cosa fa lo script automaticamente:
 1. Esegue l'intera suite `pytest -v` (blocca la build se un solo test fallisce).
-2. Compila `PoE2-AI-Advisor.exe` standalone con PyInstaller (senza console nera, con icona personalizzata).
-3. Crea un pacchetto pulito in `release/dist/PoE2-AI-Advisor-v1.0.0-win64.zip` contenente:
-   * `PoE2-AI-Advisor.exe`
+2. Compila `PoE2-AI-Overlay.exe` standalone con PyInstaller (senza console nera, con icona personalizzata).
+3. Crea un pacchetto pulito in `release/dist/PoE2-AI-Overlay-v1.0.0-win64.zip` contenente:
+   * `PoE2-AI-Overlay.exe`
    * `assets/app_icon.png`
    * `data/class_skills.json` e `data/chance_bases.json`
    * `.env.example` e `README.md`
@@ -78,15 +78,15 @@ Cosa fa lo script automaticamente:
 ## Step 5 — Pubblica la GitHub Release (`v1.0.0`)
 1. Crea e pusha il tag di versione:
    ```powershell
-   git tag -a v1.0.0 -m "PoE2 AI-Advisor v1.0.0"
+   git tag -a v1.0.0 -m "PoE2 AI-Overlay v1.0.0"
    git push origin v1.0.0
    ```
 2. Su GitHub, vai nella pagina del tuo repository → colonna di destra **Releases** → **Draft a new release**.
 3. **Choose a tag:** seleziona `v1.0.0`.
-4. **Release title:** `PoE2 AI-Advisor v1.0.0`.
+4. **Release title:** `PoE2 AI-Overlay v1.0.0`.
 5. **Description:** copia e incolla il contenuto di [RELEASE_NOTES_v1.0.0.md](RELEASE_NOTES_v1.0.0.md) e aggiungi in fondo l'hash presente in `release/dist/SHA256SUMS.txt`.
 6. **Attach binaries:** trascina i 2 file da `release/dist/`:
-   * `PoE2-AI-Advisor-v1.0.0-win64.zip`
+   * `PoE2-AI-Overlay-v1.0.0-win64.zip`
    * `SHA256SUMS.txt`
 7. Clicca **Publish release**!
 

@@ -245,12 +245,12 @@ class OverlayApp:
         self.main_window.setWindowIcon(app_icon)
 
         self.tray = QSystemTrayIcon(app_icon)
-        self.tray.setToolTip(f"PoE2 AI-Advisor v{__version__}")
+        self.tray.setToolTip(f"PoE2 AI-Overlay v{__version__}")
         self.tray.activated.connect(self._on_tray_activated)
 
         menu = QMenu()
 
-        header = QAction(f"PoE2 AI-Advisor v{__version__}", menu)
+        header = QAction(f"PoE2 AI-Overlay v{__version__}", menu)
         header.setEnabled(False)
         menu.addAction(header)
         menu.addSeparator()
@@ -271,7 +271,7 @@ class OverlayApp:
         self.tray.setContextMenu(menu)
         self.tray.show()
         logger.info(
-            "PoE2 AI-Advisor v%s armed (profile=%s, ai=%s/%s, inspect=%s, equip=%s, hud=%s)",
+            "PoE2 AI-Overlay v%s armed (profile=%s, ai=%s/%s, inspect=%s, equip=%s, hud=%s)",
             __version__,
             self.gear_manager.active_profile,
             self.config.ai.provider,
@@ -537,7 +537,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    app.setApplicationName("PoE2 AI-Advisor")
+    app.setApplicationName("PoE2 AI-Overlay")
     app.setWindowIcon(_load_app_icon())
 
     # Single-instance guard: if already running, bring the existing window to front and exit

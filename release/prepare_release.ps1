@@ -19,7 +19,7 @@ try {
         throw "Tests failed! Aborting release build."
     }
 
-    Write-Host "`n=== [2/4] Building standalone PoE2-AI-Advisor.exe ===" -ForegroundColor Cyan
+    Write-Host "`n=== [2/4] Building standalone PoE2-AI-Overlay.exe ===" -ForegroundColor Cyan
     .\build_exe.ps1
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed!"
@@ -27,8 +27,8 @@ try {
 
     Write-Host "`n=== [3/4] Packaging clean release zip (zero secrets/personal data) ===" -ForegroundColor Cyan
     $DistRoot = Join-Path $PSScriptRoot "dist"
-    $StageDir = Join-Path $DistRoot "PoE2-AI-Advisor-v$Version-win64"
-    $ZipPath  = Join-Path $DistRoot "PoE2-AI-Advisor-v$Version-win64.zip"
+    $StageDir = Join-Path $DistRoot "PoE2-AI-Overlay-v$Version-win64"
+    $ZipPath  = Join-Path $DistRoot "PoE2-AI-Overlay-v$Version-win64.zip"
     $HashPath = Join-Path $DistRoot "SHA256SUMS.txt"
 
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
@@ -37,7 +37,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $StageDir "assets") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "data") -Force | Out-Null
 
-    Copy-Item "dist\PoE2-AI-Advisor.exe" (Join-Path $StageDir "PoE2-AI-Advisor.exe")
+    Copy-Item "dist\PoE2-AI-Overlay.exe" (Join-Path $StageDir "PoE2-AI-Overlay.exe")
     if (Test-Path "assets") {
         Copy-Item "assets\*" (Join-Path $StageDir "assets") -Recurse -Force
     }

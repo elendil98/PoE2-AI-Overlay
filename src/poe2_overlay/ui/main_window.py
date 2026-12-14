@@ -298,7 +298,7 @@ class AdvisorMainWindow(QWidget):
             icon_lbl.setPixmap(pix)
             tb_layout.addWidget(icon_lbl)
 
-        title_lbl = QLabel("POE2 AI-ADVISOR  ·  POE2")
+        title_lbl = QLabel("POE2 AI-OVERLAY  ·  POE2")
         title_lbl.setObjectName("AppTitle")
         tb_layout.addWidget(title_lbl)
         tb_layout.addStretch(1)

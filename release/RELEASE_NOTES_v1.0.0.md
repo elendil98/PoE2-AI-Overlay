@@ -1,4 +1,4 @@
-# PoE2 AI-Advisor v1.0.0
+# PoE2 AI-Overlay v1.0.0
 
 Lightweight, controller-friendly (**Steam Input safe**), hybrid AI desktop overlay for **Path of Exile 2** on Windows (*Windowed Fullscreen*).
 
@@ -21,8 +21,8 @@ Lightweight, controller-friendly (**Steam Input safe**), hybrid AI desktop overl
 ---
 
 ## Quick Start (Windows)
-1. Download and extract `PoE2-AI-Advisor-v1.0.0-win64.zip`.
-2. Run `PoE2-AI-Advisor.exe`.
+1. Download and extract `PoE2-AI-Overlay-v1.0.0-win64.zip`.
+2. Run `PoE2-AI-Overlay.exe`.
 3. *(Optional, for Tier 2 AI & Craft Advice)* Open **Settings**, paste your personal Google AI Studio `GEMINI_API_KEY`, and click **Save Settings**.
 4. Open **My Gear** to import your Path of Building 2 code (or equip items directly in-game with `F5 → F6`).
 5. Set Path of Exile 2 to **Windowed Fullscreen**, hover any item, and press **`F5`**!
@@ -30,7 +30,7 @@ Lightweight, controller-friendly (**Steam Input safe**), hybrid AI desktop overl
 ## Default Hotkeys
 * **`F5`** — Inspect hovered item
 * **`F6`** — Equip last inspected item *(or **Craft Advice** if already equipped)*
-* **`F7`** — Show / Hide Advisor window
+* **`F7`** — Show / Hide Overlay window
 * **`F8`** — Open Build Sync (`My Gear`)
 * **`F9`** — Toggle In-Game Side HUD
 
@@ -38,5 +38,5 @@ Lightweight, controller-friendly (**Steam Input safe**), hybrid AI desktop overl
 
 ## Checksum (SHA-256)
 ```text
-be314894a6581f6840a655e7a2245aa946002af0877c07a8cceb41b6245dd015  PoE2-AI-Advisor-v1.0.0-win64.zip
+e9c6ded0800c084cc3a17f9a7bc1a71dcf21a74868782eddaee22a4630df4fdd  PoE2-AI-Overlay-v1.0.0-win64.zip
 ```
