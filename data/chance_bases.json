@@ -1,0 +1,50 @@
+{
+  "heavy belt": {
+    "target": "Headhunter",
+    "note": "Top Orb of Chance base (jackpot: Headhunter; shared pool with Waistgate). Keep to chance or sell white in bulk."
+  },
+  "utility belt": {
+    "target": "Mageblood / Ingenuity",
+    "note": "High-value endgame belt base for Orb of Chance or bulk trade."
+  },
+  "stellar amulet": {
+    "target": "Astramentis",
+    "note": "Iconic Orb of Chance base for Astramentis (+all attributes). High bulk trade demand."
+  },
+  "sapphire ring": {
+    "target": "Dream Fragments",
+    "note": "Top Orb of Chance ring base for Dream Fragments (mana & freeze immunity). Keep or sell white."
+  },
+  "gold ring": {
+    "target": "Ventor's Gamble / Andvarius",
+    "note": "Popular Magic Find Orb of Chance base with multiple valuable unique outcomes."
+  },
+  "gold amulet": {
+    "target": "Rarity Chase Uniques",
+    "note": "Valuable white Rarity implicit base for Orb of Chance or crafting."
+  },
+  "solar amulet": {
+    "target": "Spirit Amulet Uniques",
+    "note": "Valuable Spirit implicit white base for crafting or Orb of Chance."
+  },
+  "emerald ring": {
+    "target": "Death Rush / Thief's Torment",
+    "note": "Useful white ring base for Orb of Chance (Onslaught / Leech uniques)."
+  },
+  "pearl ring": {
+    "target": "Polcirkeln / Call of the Brotherhood",
+    "note": "Popular white ring base for Orb of Chance (Cold shatter / elemental conversion)."
+  },
+  "ornate belt": {
+    "target": "Ryslatha's Coil",
+    "note": "Melee physical chase belt base for Orb of Chance."
+  },
+  "smuggler coat": {
+    "target": "Queen of the Forest",
+    "note": "Popular evasion movement-speed chase armour base for Orb of Chance."
+  },
+  "dualstring bow": {
+    "target": "Top Bow Craft / Chance Base",
+    "note": "Fires an additional arrow implicit — valuable white base for crafting or trade."
+  }
+}

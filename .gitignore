@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Secrets & local runtime data
+.env
+data/config.json
+data/build_profile.json
+data/equipped_gear.json
+data/profiles/
+data/eval_cache.db
+data/poe2_notables.json
+data/fuzz_corpus_cache.json
+data/*.log
+data/*.log.*
+
+# Local reference / release build outputs
+exile-advisor-*/
+release/dist/

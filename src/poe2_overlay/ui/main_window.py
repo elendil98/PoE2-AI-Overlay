@@ -1,0 +1,2082 @@
+"""Exile Advisor inspired gothic PoE 2 main window with Home, My Gear, Hotkeys, and Settings tabs."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import math
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from poe2_overlay.config import (
+    APP_ICON_PATH,
+    AppConfig,
+    get_gemini_api_key,
+    load_class_skills,
+    save_gemini_api_key,
+)
+from poe2_overlay.core.logging_setup import LOG_FILE_PATH
+from poe2_overlay.core.models import (
+    CANONICAL_SLOTS,
+    BuildBlueprint,
+    BuildProfile,
+    BuildTraits,
+    CharacterSummary,
+    EquippedGearState,
+    GuidanceMode,
+    PassiveTreeSummary,
+    ReferenceBuild,
+)
+from poe2_overlay.sync.build_advisor import (
+    MAX_REFS_BY_MODE,
+    WEAPON_STYLE_OPTIONS,
+    search_similar_builds,
+    synthesize_blueprint,
+    url_to_reference_build,
+)
+from poe2_overlay.win32.window_utils import IS_WINDOWS
+from poe2_overlay.sync.passive_tree_db import load_passive_tree_db, sync_passive_tree_db
+from poe2_overlay.sync.pob_importer import BuildImportResult, import_from_pob_input
+from poe2_overlay.sync.poeninja_client import import_from_poeninja, is_poeninja_url
+from poe2_overlay.sync.vendor_search import PRESET_LABELS, generate_vendor_search
+from poe2_overlay.ui.styles import (
+    ACCENT_AMBER,
+    ACCENT_GREEN,
+    ACCENT_RED,
+    BORDER_BRONZE,
+    BORDER_GOLD,
+    TEXT_BODY,
+    TEXT_GOLD,
+    build_main_window_stylesheet,
+    paint_gothic_corner_accents,
+)
+
+SINGLE_KEY_OPTIONS = [
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "Insert",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Pause",
+]
+
+GEMINI_MODEL_OPTIONS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.5-pro",
+]
+
+
+class _BuildImportWorker(QThread):
+    finished_ok = Signal(object)  # emits BuildImportResult
+    failed = Signal(str)
+
+    def __init__(self, raw_input: str) -> None:
+        super().__init__()
+        self._raw_input = raw_input
+
+    def run(self) -> None:
+        try:
+            if is_poeninja_url(self._raw_input):
+                result = import_from_poeninja(self._raw_input)
+            else:
+                result = import_from_pob_input(self._raw_input)
+            self.finished_ok.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _BuildSearchWorker(QThread):
+    finished_ok = Signal(list)  # list[ReferenceBuild]
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        char_class: str,
+        ascendancy: str,
+        core_skills: list[str],
+        api_key: str,
+        model: str,
+    ) -> None:
+        super().__init__()
+        self._char_class = char_class
+        self._ascendancy = ascendancy
+        self._core_skills = core_skills
+        self._api_key = api_key
+        self._model = model
+
+    def run(self) -> None:
+        try:
+            builds = search_similar_builds(
+                char_class=self._char_class,
+                ascendancy=self._ascendancy,
+                core_skills=self._core_skills,
+                api_key=self._api_key,
+                model=self._model,
+            )
+            self.finished_ok.emit(builds)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _BlueprintSynthWorker(QThread):
+    finished_ok = Signal(object)  # BuildBlueprint
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        mode: GuidanceMode,
+        core_skills: list[str],
+        refs: list[ReferenceBuild],
+        character: CharacterSummary | None,
+        api_key: str,
+        model: str,
+        user_traits: BuildTraits | None = None,
+    ) -> None:
+        super().__init__()
+        self._mode = mode
+        self._core_skills = core_skills
+        self._refs = refs
+        self._character = character
+        self._api_key = api_key
+        self._model = model
+        self._user_traits = user_traits
+
+    def run(self) -> None:
+        try:
+            bp = synthesize_blueprint(
+                mode=self._mode,
+                core_skills=self._core_skills,
+                reference_builds=self._refs,
+                character=self._character,
+                api_key=self._api_key,
+                model=self._model,
+                user_traits=self._user_traits,
+            )
+            self.finished_ok.emit(bp)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _TreeDbSyncWorker(QThread):
+    finished_ok = Signal(str, int)  # (tree_version, notable_count)
+    failed = Signal(str)
+
+    def run(self) -> None:
+        try:
+            db = sync_passive_tree_db()
+            self.finished_ok.emit(db.tree_version, len(db.notables))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _GothicShell(QFrame):
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        painter = QPainter(self)
+        paint_gothic_corner_accents(painter, QRectF(self.rect()), BORDER_GOLD)
+        painter.end()
+
+
+class AdvisorMainWindow(QWidget):
+    """Main configuration & overview window opened on startup (hides to tray on close)."""
+
+    config_updated = Signal(AppConfig)
+    toggle_hud_requested = Signal()
+    build_imported = Signal(object)  # emits BuildImportResult
+    build_focus_updated = Signal(str, list)  # (archetype, active_skills)
+    slot_clear_requested = Signal(str)  # emits canonical slot name
+    profile_switched = Signal(str)
+    profile_created = Signal(str)
+    profile_renamed = Signal(str, str)  # (old_name, new_name)
+    profile_deleted = Signal(str)
+    blueprint_synthesized = Signal(object)  # BuildBlueprint
+
+    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._drag_pos: QPoint | None = None
+        self._active_workers: set[QThread] = set()
+        self._current_character: CharacterSummary | None = None
+        self._current_profile: BuildProfile | None = None
+        self._current_gear: EquippedGearState | None = None
+        self._class_skills_catalog: dict[str, list[str]] = load_class_skills()
+        self._skill_checkboxes: dict[str, QCheckBox] = {}
+        self._trait_checkboxes: list[tuple[str, str, QCheckBox]] = []  # (category, label, cb)
+        self._ref_builds: list[ReferenceBuild] = []
+        self._search_results: list[ReferenceBuild] = []
+
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMinimumSize(780, 540)
+
+        # Smart initial sizing (1180x760 default, clamped to 88% of available screen on smaller monitors)
+        target_w = self._config.overlay.window_width
+        target_h = self._config.overlay.window_height
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            target_w = min(target_w, int(geo.width() * 0.88))
+            target_h = min(target_h, int(geo.height() * 0.88))
+        self.resize(max(780, target_w), max(540, target_h))
+        self.setWindowOpacity(self._config.overlay.window_opacity)
+
+        self._build_ui()
+        self.setStyleSheet(build_main_window_stylesheet())
+        self._sync_ui_from_config()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self._shell = _GothicShell(self)
+        self._shell.setObjectName("MainShell")
+        outer.addWidget(self._shell)
+
+        root = QVBoxLayout(self._shell)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(0)
+
+        # --- Custom Gothic Title Bar ---
+        title_bar = QFrame(self._shell)
+        title_bar.setObjectName("TitleBar")
+        title_bar.setFixedHeight(40)
+        tb_layout = QHBoxLayout(title_bar)
+        tb_layout.setContentsMargins(12, 0, 10, 0)
+        tb_layout.setSpacing(8)
+
+        if APP_ICON_PATH.exists():
+            icon_lbl = QLabel()
+            pix = QPixmap(str(APP_ICON_PATH)).scaled(
+                22,
+                22,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            icon_lbl.setPixmap(pix)
+            tb_layout.addWidget(icon_lbl)
+
+        title_lbl = QLabel("POE2 AI-ADVISOR  ·  POE2")
+        title_lbl.setObjectName("AppTitle")
+        tb_layout.addWidget(title_lbl)
+        tb_layout.addStretch(1)
+
+        self._armed_label = QLabel()
+        self._armed_label.setObjectName("ArmedStatus")
+        tb_layout.addWidget(self._armed_label)
+
+        min_btn = QPushButton("—")
+        min_btn.setObjectName("TitleBtn")
+        min_btn.setToolTip("Minimize")
+        min_btn.clicked.connect(self.showMinimized)
+        tb_layout.addWidget(min_btn)
+
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("TitleCloseBtn")
+        close_btn.setToolTip("Hide to System Tray")
+        close_btn.clicked.connect(self.hide)
+        tb_layout.addWidget(close_btn)
+
+        root.addWidget(title_bar)
+
+        # --- Character Profile Bar + Tabs Area ---
+        content_wrap = QWidget(self._shell)
+        content_layout = QVBoxLayout(content_wrap)
+        content_layout.setContentsMargins(16, 10, 16, 10)
+        content_layout.setSpacing(8)
+
+        prof_bar = QHBoxLayout()
+        prof_bar.setSpacing(8)
+        prof_lbl = QLabel("Character Profile:")
+        prof_lbl.setObjectName("MutedText")
+        prof_bar.addWidget(prof_lbl)
+
+        self._profile_combo = QComboBox()
+        self._profile_combo.setMinimumWidth(170)
+        self._profile_combo.currentTextChanged.connect(self._on_profile_combo_changed)
+        prof_bar.addWidget(self._profile_combo)
+
+        new_prof_btn = QPushButton("+ New")
+        new_prof_btn.setToolTip("Create a new character profile")
+        new_prof_btn.clicked.connect(self._prompt_new_profile)
+        prof_bar.addWidget(new_prof_btn)
+
+        rename_prof_btn = QPushButton("Rename")
+        rename_prof_btn.setToolTip("Rename the currently selected profile")
+        rename_prof_btn.clicked.connect(self._prompt_rename_profile)
+        prof_bar.addWidget(rename_prof_btn)
+
+        self._del_prof_btn = QPushButton("Delete")
+        self._del_prof_btn.setToolTip("Delete the currently selected profile")
+        self._del_prof_btn.clicked.connect(self._prompt_delete_profile)
+        prof_bar.addWidget(self._del_prof_btn)
+        prof_bar.addStretch(1)
+        content_layout.addLayout(prof_bar)
+
+        self._tabs = QTabWidget(content_wrap)
+        self._tabs.addTab(self._build_home_tab(), "★ Home")
+        self._tabs.addTab(self._build_gear_tab(), "My Gear")
+        self._tabs.addTab(self._build_guides_tab(), "Build && Guides")
+        self._tabs.addTab(self._build_hotkeys_tab(), "Hotkeys")
+        self._tabs.addTab(self._build_settings_tab(), "Settings")
+        self._tabs.addTab(self._build_logs_tab(), "Logs")
+        content_layout.addWidget(self._tabs)
+        root.addWidget(content_wrap, 1)
+
+        # --- Footer Bar ---
+        footer = QFrame(self._shell)
+        footer.setObjectName("FooterBar")
+        footer.setFixedHeight(46)
+        f_layout = QHBoxLayout(footer)
+        f_layout.setContentsMargins(16, 6, 16, 6)
+        f_layout.setSpacing(12)
+
+        sync_shortcut_btn = QPushButton("Import / Sync Build")
+        sync_shortcut_btn.clicked.connect(self.focus_gear_tab)
+        f_layout.addWidget(sync_shortcut_btn)
+
+        hud_btn = QPushButton("Toggle Side HUD")
+        hud_btn.clicked.connect(self.toggle_hud_requested.emit)
+        f_layout.addWidget(hud_btn)
+
+        f_layout.addStretch(1)
+
+        op_lbl = QLabel("This window:   see-through")
+        op_lbl.setObjectName("MutedText")
+        f_layout.addWidget(op_lbl)
+
+        self._opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self._opacity_slider.setRange(45, 100)
+        self._opacity_slider.setFixedWidth(130)
+        self._opacity_slider.valueChanged.connect(self._on_opacity_changed)
+        f_layout.addWidget(self._opacity_slider)
+
+        solid_lbl = QLabel("solid")
+        solid_lbl.setObjectName("MutedText")
+        f_layout.addWidget(solid_lbl)
+
+        size_grip = QSizeGrip(self)
+        size_grip.setFixedSize(16, 16)
+        size_grip.setToolTip("Drag to resize window")
+        f_layout.addWidget(size_grip, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
+
+        root.addWidget(footer)
+
+    def focus_gear_tab(self) -> None:
+        self._tabs.setCurrentIndex(1)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    # ---------------- Tabs ----------------
+
+    def _build_home_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
+
+        # Left Card: Character Summary
+        char_card = QFrame()
+        char_card.setObjectName("SectionCard")
+        c_lay = QVBoxLayout(char_card)
+        c_lay.setContentsMargins(14, 12, 14, 12)
+        c_lay.setSpacing(6)
+
+        c_title = QLabel("Your character")
+        c_title.setObjectName("SectionTitle")
+        c_lay.addWidget(c_title)
+
+        self._char_line_1 = QLabel("✓ No build synced yet — open My Gear to import PoB2 / poe.ninja")
+        self._char_line_2 = QLabel("✓ Gear: 0 slots saved")
+        self._char_line_3 = QLabel("✓ Resistances: —")
+        self._char_line_4 = QLabel("✓ Attribute margins: —")
+        self._char_line_5 = QLabel("✓ Core skills: —")
+        self._char_line_6 = QLabel()
+        self._char_line_zone = QLabel("✓ Live zone (Client.txt): waiting for PoE 2...")
+        for lbl in (
+            self._char_line_1,
+            self._char_line_2,
+            self._char_line_3,
+            self._char_line_4,
+            self._char_line_5,
+            self._char_line_6,
+            self._char_line_zone,
+        ):
+            lbl.setWordWrap(True)
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            c_lay.addWidget(lbl)
+        c_lay.addStretch(1)
+        top_row.addWidget(char_card, 3)
+
+        # Right Card: Quick Keys
+        keys_card = QFrame()
+        keys_card.setObjectName("SectionCard")
+        k_lay = QVBoxLayout(keys_card)
+        k_lay.setContentsMargins(14, 12, 14, 12)
+        k_lay.setSpacing(7)
+
+        k_title = QLabel("Quick keys")
+        k_title.setObjectName("SectionTitle")
+        k_lay.addWidget(k_title)
+
+        self._qk_inspect = self._add_keycap_row(k_lay, "F5", "inspect hovered item")
+        self._qk_equip = self._add_keycap_row(k_lay, "F6", "mark item as equipped")
+        self._qk_toggle = self._add_keycap_row(k_lay, "F7", "show / hide this window")
+        self._qk_sync = self._add_keycap_row(k_lay, "F8", "open build sync")
+        self._qk_hud = self._add_keycap_row(k_lay, "F9", "toggle side HUD")
+
+        hint = QLabel("Change any single key in the Hotkeys tab (zero Alt conflicts).")
+        hint.setObjectName("MutedText")
+        hint.setWordWrap(True)
+        k_lay.addWidget(hint)
+        k_lay.addStretch(1)
+        top_row.addWidget(keys_card, 2)
+
+        layout.addLayout(top_row)
+
+        # Bottom Card: Next Up / Upgrade Goals
+        up_card = QFrame()
+        up_card.setObjectName("SectionCard")
+        u_lay = QVBoxLayout(up_card)
+        u_lay.setContentsMargins(14, 12, 14, 12)
+        u_lay.setSpacing(6)
+
+        u_title = QLabel("Next up: what to upgrade")
+        u_title.setObjectName("SectionTitle")
+        u_lay.addWidget(u_title)
+
+        self._upgrades_label = QLabel()
+        self._upgrades_label.setWordWrap(True)
+        self._upgrades_label.setTextFormat(Qt.TextFormat.RichText)
+        self._upgrades_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self._upgrades_label.setText(
+            f'<span style="color:{ACCENT_AMBER};">▲ Import your build in <b>My Gear</b> '
+            "(or click Load Sample Duelist) to see live resistance gaps, gem attribute margins, and weakest slots.</span>"
+        )
+        u_lay.addWidget(self._upgrades_label)
+
+        # Vendor / Stash Regex Search Bar (<= 50 chars)
+        vr_title = QLabel("Vendor & Stash Regex (paste into PoE 2 vendor search, ≤50 chars)")
+        vr_title.setObjectName("MutedText")
+        u_lay.addWidget(vr_title)
+
+        vr_row = QHBoxLayout()
+        vr_row.setSpacing(6)
+        self._vendor_preset_combo = QComboBox()
+        for p_key, p_lbl in PRESET_LABELS:
+            self._vendor_preset_combo.addItem(p_lbl, p_key)
+        self._vendor_preset_combo.setFixedWidth(165)
+        self._vendor_preset_combo.currentIndexChanged.connect(self._update_vendor_regex_preview)
+        vr_row.addWidget(self._vendor_preset_combo)
+
+        self._vendor_regex_edit = QLineEdit()
+        self._vendor_regex_edit.setReadOnly(True)
+        self._vendor_regex_edit.setStyleSheet("font-family: 'Cascadia Mono', 'Consolas', monospace;")
+        vr_row.addWidget(self._vendor_regex_edit, 1)
+
+        copy_vr_btn = QPushButton("Copy Regex")
+        copy_vr_btn.clicked.connect(self._copy_vendor_regex)
+        vr_row.addWidget(copy_vr_btn)
+
+        self._vendor_copy_lbl = QLabel("")
+        self._vendor_copy_lbl.setObjectName("MutedText")
+        vr_row.addWidget(self._vendor_copy_lbl)
+        u_lay.addLayout(vr_row)
+
+        u_lay.addStretch(1)
+        layout.addWidget(up_card, 1)
+
+        return page
+
+    def _add_keycap_row(self, parent_layout: QVBoxLayout, key_text: str, desc: str) -> QLabel:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        cap = QLabel(key_text)
+        cap.setObjectName("Keycap")
+        cap.setFixedWidth(56)
+        cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl = QLabel(desc)
+        row.addWidget(cap)
+        row.addWidget(lbl, 1)
+        parent_layout.addLayout(row)
+        return cap
+
+    def _build_gear_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(10)
+
+        # Import Bar Card
+        imp_card = QFrame()
+        imp_card.setObjectName("SectionCard")
+        i_lay = QVBoxLayout(imp_card)
+        i_lay.setContentsMargins(14, 10, 14, 10)
+        i_lay.setSpacing(8)
+
+        title = QLabel("Build Sync — Path of Building 2 / pobb.in / poe.ninja")
+        title.setObjectName("SectionTitle")
+        i_lay.addWidget(title)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._import_input = QLineEdit()
+        self._import_input.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self._import_input.setPlaceholderText(
+            "Paste Path of Building 2 export code (from PoB2 or poe.ninja 'Copy PoB code') or pobb.in link..."
+        )
+        row.addWidget(self._import_input, 1)
+
+        self._import_btn = QPushButton("Import && Sync")
+        self._import_btn.clicked.connect(self._start_build_import)
+        row.addWidget(self._import_btn)
+        i_lay.addLayout(row)
+
+        self._import_status = QLabel(
+            "Tip: Press F6 (or click Equip on the popup) anytime in-game to update a slot locally with 0 tokens."
+        )
+        self._import_status.setObjectName("MutedText")
+        self._import_status.setWordWrap(True)
+        i_lay.addWidget(self._import_status)
+
+        layout.addWidget(imp_card)
+
+        # Equipped Gear Table (with per-row Remove button)
+        self._gear_table = QTableWidget(len(CANONICAL_SLOTS), 6)
+        self._gear_table.setHorizontalHeaderLabels(
+            ["Slot", "Equipped Item", "iLvl", "Key Stats", "Score", ""]
+        )
+        self._gear_table.verticalHeader().setVisible(False)
+        self._gear_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._gear_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._gear_table.setAlternatingRowColors(True)
+        self._gear_table.setStyleSheet(
+            f"QTableWidget {{ background-color: #1D1814; alternate-background-color: #231D18; "
+            f"color: {TEXT_BODY}; gridline-color: #362B1F; border: 1px solid #3D3123; font-size: 11.5px; }}"
+            f"QHeaderView::section {{ background-color: #261F18; color: {TEXT_GOLD}; "
+            f"border: 1px solid #3D3123; padding: 5px; font-family: 'Georgia', serif; font-size: 11.5px; }}"
+            f"QTableWidget::item:selected {{ background-color: #382C20; color: {TEXT_GOLD}; }}"
+        )
+        hdr = self._gear_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self._gear_table.setColumnWidth(0, 105)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self._gear_table.setColumnWidth(5, 76)
+
+        layout.addWidget(self._gear_table, 1)
+        return page
+
+    def _build_guides_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
+
+        # ---- LEFT COLUMN: Skills + Reference Guides + Online Search ----
+        left_card = QFrame()
+        left_card.setObjectName("SectionCard")
+        l_lay = QVBoxLayout(left_card)
+        l_lay.setContentsMargins(14, 12, 14, 12)
+        l_lay.setSpacing(8)
+
+        # Top row: Passive counter + Guidance Mode
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(8)
+        self._passive_points_lbl = QLabel("0 Passive Points")
+        self._passive_points_lbl.setStyleSheet(
+            f"font-family: 'Georgia', serif; font-size: 13.5px; font-weight: 700; color: {TEXT_GOLD};"
+        )
+        hdr_row.addWidget(self._passive_points_lbl, 1)
+
+        mode_lbl = QLabel("Mode:")
+        mode_lbl.setObjectName("MutedText")
+        hdr_row.addWidget(mode_lbl)
+
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("Flexible (1–3 Guides)", "flexible")
+        self._mode_combo.addItem("Strict (1 Guide)", "strict")
+        self._mode_combo.currentIndexChanged.connect(self._on_guidance_mode_changed)
+        hdr_row.addWidget(self._mode_combo)
+        l_lay.addLayout(hdr_row)
+
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(6)
+        self._passive_meta = QLabel("Tree version: —  •  Snapshot hash: —")
+        self._passive_meta.setObjectName("MutedText")
+        meta_row.addWidget(self._passive_meta, 1)
+
+        self._tree_db_btn = QPushButton("Sync Tree DB")
+        self._tree_db_btn.setToolTip(
+            "Download latest official Path of Building 2 passive tree notables from GitHub"
+        )
+        self._tree_db_btn.setStyleSheet("padding: 2px 8px; font-size: 10.5px;")
+        self._tree_db_btn.clicked.connect(self._start_tree_db_sync)
+        meta_row.addWidget(self._tree_db_btn)
+        l_lay.addLayout(meta_row)
+
+        # Core Skills (class preset loader + manual add + spacious list with per-row Remove)
+        sk_hdr_row = QHBoxLayout()
+        sk_hdr_row.setSpacing(6)
+        sk_lbl = QLabel("Core Skills (check what you play):")
+        sk_lbl.setObjectName("SectionTitle")
+        sk_hdr_row.addWidget(sk_lbl, 1)
+
+        self._class_skill_combo = QComboBox()
+        self._class_skill_combo.addItems(list(self._class_skills_catalog.keys()) or ["Duelist"])
+        self._class_skill_combo.setFixedWidth(115)
+        sk_hdr_row.addWidget(self._class_skill_combo)
+
+        load_cls_btn = QPushButton("+ Load Class Skills")
+        load_cls_btn.setToolTip("Load main PoE 2 skills for the selected class (unchecked by default)")
+        load_cls_btn.clicked.connect(self._load_selected_class_skills)
+        sk_hdr_row.addWidget(load_cls_btn)
+        l_lay.addLayout(sk_hdr_row)
+
+        add_sk_row = QHBoxLayout()
+        add_sk_row.setSpacing(6)
+        self._add_skill_edit = QLineEdit()
+        self._add_skill_edit.setPlaceholderText("Add custom skill (e.g. Charged Slash)...")
+        self._add_skill_edit.returnPressed.connect(self._add_custom_skill)
+        add_sk_row.addWidget(self._add_skill_edit, 1)
+
+        add_sk_btn = QPushButton("+ Add")
+        add_sk_btn.clicked.connect(self._add_custom_skill)
+        add_sk_row.addWidget(add_sk_btn)
+
+        save_sk_btn = QPushButton("Save Skills")
+        save_sk_btn.setStyleSheet(
+            "QPushButton { background-color: #263322; color: #A6E89A; border: 1px solid #4B7A43; }"
+            "QPushButton:hover { background-color: #32452D; border-color: #78C86A; }"
+        )
+        save_sk_btn.clicked.connect(self._save_build_focus)
+        add_sk_row.addWidget(save_sk_btn)
+        l_lay.addLayout(add_sk_row)
+
+        self._skills_list = QListWidget()
+        self._skills_list.setMinimumHeight(190)
+        self._skills_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._skills_list.setStyleSheet(
+            f"QListWidget {{ background-color: #181410; color: {TEXT_BODY}; "
+            f"border: 1px solid #3D3123; border-radius: 3px; padding: 3px; }}"
+        )
+        l_lay.addWidget(self._skills_list, 1)
+
+        self._skills_saved_lbl = QLabel("Saved skills: none yet")
+        self._skills_saved_lbl.setObjectName("MutedText")
+        self._skills_saved_lbl.setWordWrap(True)
+        l_lay.addWidget(self._skills_saved_lbl)
+
+        # Reference Guides Input + Search Similar
+        ref_lbl = QLabel("Reference Build Guides (Mobalytics / Maxroll / PoE 2):")
+        ref_lbl.setObjectName("SectionTitle")
+        l_lay.addWidget(ref_lbl)
+
+        url_row = QHBoxLayout()
+        url_row.setSpacing(6)
+        self._ref_url_edit = QLineEdit()
+        self._ref_url_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._ref_url_edit.setPlaceholderText("Paste build guide URL (e.g. mobalytics.gg/poe-2/builds/...)")
+        self._ref_url_edit.returnPressed.connect(self._add_ref_url)
+        url_row.addWidget(self._ref_url_edit, 1)
+
+        add_url_btn = QPushButton("+ URL")
+        add_url_btn.clicked.connect(self._add_ref_url)
+        url_row.addWidget(add_url_btn)
+
+        self._search_btn = QPushButton("Search Similar")
+        self._search_btn.setToolTip("Search online for similar PoE 2 builds using your core skills")
+        self._search_btn.clicked.connect(self._start_build_search)
+        url_row.addWidget(self._search_btn)
+        l_lay.addLayout(url_row)
+
+        # Attached Reference Guides Container
+        self._refs_container = QWidget()
+        self._refs_layout = QVBoxLayout(self._refs_container)
+        self._refs_layout.setContentsMargins(0, 2, 0, 2)
+        self._refs_layout.setSpacing(4)
+        l_lay.addWidget(self._refs_container)
+
+        # Online Search Results Container (collapsible)
+        self._search_status = QLabel("")
+        self._search_status.setObjectName("MutedText")
+        self._search_status.setWordWrap(True)
+        l_lay.addWidget(self._search_status)
+
+        self._search_results_container = QWidget()
+        self._search_results_layout = QVBoxLayout(self._search_results_container)
+        self._search_results_layout.setContentsMargins(0, 0, 0, 0)
+        self._search_results_layout.setSpacing(4)
+        l_lay.addWidget(self._search_results_container)
+
+        layout.addWidget(left_card, 11)
+
+        # ---- RIGHT COLUMN: Synthesized AI Build Blueprint ----
+        right_card = QFrame()
+        right_card.setObjectName("SectionCard")
+        r_lay = QVBoxLayout(right_card)
+        r_lay.setContentsMargins(14, 12, 14, 12)
+        r_lay.setSpacing(8)
+
+        bp_hdr = QHBoxLayout()
+        bp_title = QLabel("AI Build Blueprint")
+        bp_title.setObjectName("SectionTitle")
+        bp_hdr.addWidget(bp_title, 1)
+
+        self._synth_btn = QPushButton("Synthesize Build Plan")
+        self._synth_btn.setStyleSheet(
+            "QPushButton { background-color: #2B3A24; color: #B4F0A7; "
+            "border: 1px solid #5EA852; border-radius: 3px; padding: 5px 12px; "
+            "font-family: 'Georgia', serif; font-size: 11.5px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #364C2D; border-color: #8CE69B; }"
+        )
+        self._synth_btn.clicked.connect(self._start_blueprint_synthesis)
+        bp_hdr.addWidget(self._synth_btn)
+        r_lay.addLayout(bp_hdr)
+
+        self._synth_status = QLabel(
+            "Add 1 guide (Strict) or 1–3 guides (Flexible), then click Synthesize Build Plan."
+        )
+        self._synth_status.setObjectName("MutedText")
+        self._synth_status.setWordWrap(True)
+        r_lay.addWidget(self._synth_status)
+
+        # Customize Plan Box (Weapon style + checkable Build Traits + Re-Adapt Plan)
+        self._traits_box = QFrame()
+        self._traits_box.setStyleSheet(
+            "QFrame { background-color: #1A1612; border: 1px solid #3D3123; border-radius: 3px; }"
+        )
+        tb_lay = QVBoxLayout(self._traits_box)
+        tb_lay.setContentsMargins(10, 8, 10, 8)
+        tb_lay.setSpacing(6)
+
+        w_row = QHBoxLayout()
+        w_row.setSpacing(6)
+        w_lbl = QLabel("Weapon:")
+        w_lbl.setObjectName("MutedText")
+        w_row.addWidget(w_lbl)
+
+        self._weapon_style_combo = QComboBox()
+        self._weapon_style_combo.addItems(WEAPON_STYLE_OPTIONS)
+        w_row.addWidget(self._weapon_style_combo, 1)
+
+        self._readapt_btn = QPushButton("Re-Adapt Plan")
+        self._readapt_btn.setToolTip(
+            "Regenerate the Build Blueprint obeying your chosen Weapon Style and checked traits"
+        )
+        self._readapt_btn.setStyleSheet(
+            "QPushButton { background-color: #36291A; color: #F5D27A; border: 1px solid #9E7E4E; "
+            "padding: 3px 10px; font-family: 'Georgia', serif; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #4A3823; border-color: #E5CCA0; }"
+        )
+        self._readapt_btn.clicked.connect(lambda: self._start_blueprint_synthesis(use_custom_traits=True))
+        w_row.addWidget(self._readapt_btn)
+        tb_lay.addLayout(w_row)
+
+        tr_hint = QLabel("Build Traits (uncheck anything you want to exclude, then click Re-Adapt Plan):")
+        tr_hint.setObjectName("MutedText")
+        tr_hint.setWordWrap(True)
+        tb_lay.addWidget(tr_hint)
+
+        self._traits_grid_widget = QWidget()
+        self._traits_grid = QGridLayout(self._traits_grid_widget)
+        self._traits_grid.setContentsMargins(0, 0, 0, 0)
+        self._traits_grid.setHorizontalSpacing(10)
+        self._traits_grid.setVerticalSpacing(4)
+        tb_lay.addWidget(self._traits_grid_widget)
+
+        self._traits_box.hide()
+        r_lay.addWidget(self._traits_box)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
+        self._blueprint_view = QLabel()
+        self._blueprint_view.setWordWrap(True)
+        self._blueprint_view.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._blueprint_view.setTextFormat(Qt.TextFormat.RichText)
+        self._blueprint_view.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self._blueprint_view.setStyleSheet(
+            "background-color: #181410; border: 1px solid #3D3123; border-radius: 3px; padding: 10px; font-size: 11.5px;"
+        )
+        self._blueprint_view.setText(
+            f'<span style="color:#988974;">No Build Blueprint synthesized yet.<br/><br/>'
+            "Once synthesized, your <b>Passive Tree Priorities</b>, <b>Target Affixes per Slot</b>, "
+            "and <b>Key Uniques</b> will appear here and automatically guide both <b>F5</b> item checks "
+            "and the <b>To Upgrade</b> section in your Side HUD (F9).</span>"
+        )
+        scroll.setWidget(self._blueprint_view)
+        r_lay.addWidget(scroll, 1)
+
+        # Keep hidden archetype line edit for compatibility with existing signal
+        self._archetype_edit = QLineEdit()
+        self._archetype_edit.hide()
+
+        layout.addWidget(right_card, 10)
+        return page
+
+    def _selected_guidance_mode(self) -> GuidanceMode:
+        return self._mode_combo.currentData() or "flexible"
+
+    def _on_guidance_mode_changed(self) -> None:
+        mode = self._selected_guidance_mode()
+        max_refs = MAX_REFS_BY_MODE[mode]
+        if len(self._ref_builds) > max_refs:
+            self._ref_builds = self._ref_builds[:max_refs]
+            self._render_reference_builds()
+            self._synth_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._synth_status.setText(
+                f"Strict mode uses 1 build — kept the first reference guide."
+            )
+
+    def _get_checked_skills(self) -> list[str]:
+        return [name for name, cb in self._skill_checkboxes.items() if cb.isChecked()]
+
+    def _add_skill_row(self, skill_name: str, checked: bool = True) -> None:
+        key_low = skill_name.strip().lower()
+        for existing_name, cb in self._skill_checkboxes.items():
+            if existing_name.lower() == key_low:
+                if checked:
+                    cb.setChecked(True)
+                return
+
+        clean_name = skill_name.strip()
+        row_widget = QWidget()
+        row_lay = QHBoxLayout(row_widget)
+        row_lay.setContentsMargins(6, 2, 6, 2)
+        row_lay.setSpacing(6)
+
+        cb = QCheckBox(clean_name)
+        cb.setChecked(checked)
+        row_lay.addWidget(cb, 1)
+
+        rm_btn = QPushButton("✕")
+        rm_btn.setFixedSize(22, 20)
+        rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rm_btn.setToolTip(f"Remove '{clean_name}'")
+        rm_btn.setStyleSheet(
+            "QPushButton { background-color: transparent; color: #988974; border: none; font-size: 11px; padding: 0px; }"
+            "QPushButton:hover { background-color: #542722; color: #FFFFFF; border-radius: 2px; }"
+        )
+        row_lay.addWidget(rm_btn)
+
+        list_item = QListWidgetItem(self._skills_list)
+        list_item.setSizeHint(row_widget.sizeHint())
+        self._skills_list.addItem(list_item)
+        self._skills_list.setItemWidget(list_item, row_widget)
+        self._skill_checkboxes[clean_name] = cb
+
+        rm_btn.clicked.connect(
+            lambda _c=False, n=clean_name, it=list_item: self._remove_skill_row(n, it)
+        )
+
+    def _remove_skill_row(self, skill_name: str, list_item: QListWidgetItem) -> None:
+        self._skill_checkboxes.pop(skill_name, None)
+        row = self._skills_list.row(list_item)
+        if row >= 0:
+            self._skills_list.takeItem(row)
+        self._skills_saved_lbl.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._skills_saved_lbl.setText(
+            f"Removed '{skill_name}' from list — click Save Skills to persist."
+        )
+
+    def _load_selected_class_skills(self) -> None:
+        cls_name = self._class_skill_combo.currentText()
+        skills = self._class_skills_catalog.get(cls_name, [])
+        added = 0
+        for sk in skills:
+            if not any(k.lower() == sk.lower() for k in self._skill_checkboxes):
+                self._add_skill_row(sk, checked=False)
+                added += 1
+        self._skills_saved_lbl.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._skills_saved_lbl.setText(
+            f"Loaded {added} {cls_name} skills (unchecked) — check the ones you use, then click Save Skills."
+        )
+
+    def _add_custom_skill(self) -> None:
+        name = self._add_skill_edit.text().strip()
+        if not name:
+            return
+        self._add_skill_edit.clear()
+        self._add_skill_row(name, checked=True)
+        self._skills_saved_lbl.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._skills_saved_lbl.setText(
+            f"Added '{name}' — click Save Skills to save it to this profile."
+        )
+
+    def _save_build_focus(self) -> None:
+        selected_skills = self._get_checked_skills()
+        archetype = self._archetype_edit.text().strip()
+        self.build_focus_updated.emit(archetype, selected_skills)
+        prof_name = self._profile_combo.currentText() or "default"
+        sk_preview = ", ".join(selected_skills) if selected_skills else "none"
+        self._skills_saved_lbl.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._skills_saved_lbl.setText(
+            f"✓ Saved on profile '{prof_name}': {sk_preview}"
+        )
+
+    def _add_ref_url(self) -> None:
+        raw = self._ref_url_edit.text().strip()
+        if not raw:
+            return
+        try:
+            ref = url_to_reference_build(raw)
+        except ValueError as exc:
+            self._synth_status.setStyleSheet(f"color: {ACCENT_RED};")
+            self._synth_status.setText(f"⚠ {exc}")
+            return
+        self._ref_url_edit.clear()
+        self._append_reference_build(ref)
+
+    def _append_reference_build(self, ref: ReferenceBuild) -> None:
+        mode = self._selected_guidance_mode()
+        max_refs = MAX_REFS_BY_MODE[mode]
+        if any(r.url.lower() == ref.url.lower() for r in self._ref_builds):
+            return
+        if len(self._ref_builds) >= max_refs:
+            if mode == "strict":
+                self._ref_builds = [ref]
+            else:
+                self._synth_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+                self._synth_status.setText(
+                    f"⚠ Flexible mode allows up to {max_refs} reference guides. Remove one first."
+                )
+                return
+        else:
+            self._ref_builds.append(ref)
+        self._render_reference_builds()
+
+    def _remove_reference_build(self, url: str) -> None:
+        self._ref_builds = [r for r in self._ref_builds if r.url != url]
+        self._render_reference_builds()
+
+    @staticmethod
+    def _clear_layout(lay: QVBoxLayout) -> None:
+        while lay.count():
+            child = lay.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+
+    def _render_reference_builds(self) -> None:
+        self._clear_layout(self._refs_layout)
+        if not self._ref_builds:
+            empty = QLabel("No reference guides added yet.")
+            empty.setObjectName("MutedText")
+            self._refs_layout.addWidget(empty)
+            return
+
+        for ref in self._ref_builds:
+            row_frame = QFrame()
+            row_frame.setStyleSheet(
+                "QFrame { background-color: #1A1612; border: 1px solid #3D3123; border-radius: 3px; }"
+            )
+            rl = QHBoxLayout(row_frame)
+            rl.setContentsMargins(8, 4, 6, 4)
+            rl.setSpacing(6)
+
+            lbl = QLabel(f"<b>{ref.title}</b> <span style='color:#988974;'>({ref.source})</span>")
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setWordWrap(True)
+            rl.addWidget(lbl, 1)
+
+            open_btn = QPushButton("Open Link ↗")
+            open_btn.setStyleSheet("padding: 2px 7px; font-size: 10.5px;")
+            open_btn.clicked.connect(
+                lambda _c=False, u=ref.url: QDesktopServices.openUrl(QUrl(u))
+            )
+            rl.addWidget(open_btn)
+
+            rm_btn = QPushButton("✕")
+            rm_btn.setStyleSheet(
+                "padding: 2px 6px; font-size: 10.5px; color: #F2A7A0; border-color: #6E332D;"
+            )
+            rm_btn.clicked.connect(
+                lambda _c=False, u=ref.url: self._remove_reference_build(u)
+            )
+            rl.addWidget(rm_btn)
+            self._refs_layout.addWidget(row_frame)
+
+    def _start_build_search(self) -> None:
+        api_key = get_gemini_api_key()
+        if not api_key:
+            self._search_status.setStyleSheet(f"color: {ACCENT_RED};")
+            self._search_status.setText("⚠ Add your Gemini API Key in Settings first.")
+            return
+
+        ch = self._current_character
+        char_class = ch.char_class if ch else "Duelist"
+        asc = ch.ascendancy if ch else ""
+        skills = self._get_checked_skills()
+
+        self._search_btn.setEnabled(False)
+        self._search_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._search_status.setText("Searching online for similar PoE 2 builds...")
+
+        worker = _BuildSearchWorker(
+            char_class=char_class,
+            ascendancy=asc,
+            core_skills=skills,
+            api_key=api_key,
+            model=self._config.ai.model,
+        )
+        worker.finished_ok.connect(self._on_search_finished)
+        worker.failed.connect(self._on_search_failed)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_search_finished(self, builds: list[ReferenceBuild]) -> None:
+        self._search_btn.setEnabled(True)
+        self._search_results = builds
+        self._clear_layout(self._search_results_layout)
+
+        if not builds:
+            self._search_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._search_status.setText("No matching guides found — try adding a core skill or pasting a URL.")
+            return
+
+        is_dir_only = all(b.is_directory for b in builds)
+        if is_dir_only:
+            self._search_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._search_status.setText(
+                "Google Search Grounding isn't enabled on this API key — open a search link below, pick a build guide, and paste its URL above:"
+            )
+        else:
+            self._search_status.setStyleSheet(f"color: {ACCENT_GREEN};")
+            self._search_status.setText(
+                f"Found {len(builds)} similar builds — verify via Open Link ↗ and click + Add:"
+            )
+
+        for b in builds[:4]:
+            row_frame = QFrame()
+            row_frame.setStyleSheet(
+                "QFrame { background-color: #161310; border: 1px solid #352B20; border-radius: 3px; }"
+            )
+            rl = QHBoxLayout(row_frame)
+            rl.setContentsMargins(7, 4, 6, 4)
+            rl.setSpacing(6)
+
+            txt = f"<b style='color:{TEXT_GOLD};'>{b.title}</b>"
+            if b.summary:
+                txt += f"<br/><span style='color:#988974; font-size:10px;'>{b.summary}</span>"
+            lbl = QLabel(txt)
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setWordWrap(True)
+            rl.addWidget(lbl, 1)
+
+            open_btn = QPushButton("Open Link ↗")
+            open_btn.setStyleSheet("padding: 2px 6px; font-size: 10px;")
+            open_btn.clicked.connect(
+                lambda _c=False, u=b.url: QDesktopServices.openUrl(QUrl(u))
+            )
+            rl.addWidget(open_btn)
+
+            if not b.is_directory:
+                use_btn = QPushButton("+ Add")
+                use_btn.setStyleSheet(
+                    "padding: 2px 7px; font-size: 10px; background-color: #243320; color: #A6E89A; border-color: #4B7A43;"
+                )
+                use_btn.clicked.connect(lambda _c=False, ref=b: self._append_reference_build(ref))
+                rl.addWidget(use_btn)
+            self._search_results_layout.addWidget(row_frame)
+
+    def _on_search_failed(self, err: str) -> None:
+        self._search_btn.setEnabled(True)
+        self._search_status.setStyleSheet(f"color: {ACCENT_RED};")
+        self._search_status.setText(f"⚠ Search failed: {err}")
+
+    def _collect_user_traits(self) -> BuildTraits:
+        dmg: list[str] = []
+        ail: list[str] = []
+        defn: list[str] = []
+        excluded: list[str] = []
+        for cat, label, cb in self._trait_checkboxes:
+            if cb.isChecked():
+                if cat == "damage":
+                    dmg.append(label)
+                elif cat == "ailment":
+                    ail.append(label)
+                else:
+                    defn.append(label)
+            else:
+                excluded.append(label)
+        return BuildTraits(
+            weapon_style=self._weapon_style_combo.currentText(),
+            damage_types=dmg,
+            ailments=ail,
+            defenses=defn,
+            excluded_traits=excluded,
+        )
+
+    def _render_traits_box(self, bp: BuildBlueprint | None) -> None:
+        while self._traits_grid.count():
+            child = self._traits_grid.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        self._trait_checkboxes.clear()
+
+        if bp is None:
+            self._traits_box.hide()
+            return
+
+        traits = bp.traits
+        self._set_combo_text(self._weapon_style_combo, traits.weapon_style)
+
+        items: list[tuple[str, str]] = []
+        for x in traits.damage_types:
+            items.append(("damage", x))
+        for x in traits.ailments:
+            items.append(("ailment", x))
+        for x in traits.defenses:
+            items.append(("defense", x))
+
+        # Deduplicate preserving order
+        seen: set[str] = set()
+        unique_items: list[tuple[str, str]] = []
+        for cat, lbl in items:
+            if lbl.lower() not in seen:
+                seen.add(lbl.lower())
+                unique_items.append((cat, lbl))
+
+        cols = 3
+        for idx, (cat, lbl) in enumerate(unique_items):
+            cb = QCheckBox(lbl)
+            cb.setChecked(True)
+            self._traits_grid.addWidget(cb, idx // cols, idx % cols)
+            self._trait_checkboxes.append((cat, lbl, cb))
+
+        self._traits_box.show()
+
+    def _start_blueprint_synthesis(self, use_custom_traits: bool = False) -> None:
+        api_key = get_gemini_api_key()
+        if not api_key:
+            self._synth_status.setStyleSheet(f"color: {ACCENT_RED};")
+            self._synth_status.setText("⚠ Add your Gemini API Key in Settings first.")
+            return
+
+        mode = self._selected_guidance_mode()
+        skills = self._get_checked_skills()
+        if mode == "strict" and not self._ref_builds:
+            self._synth_status.setStyleSheet(f"color: {ACCENT_RED};")
+            self._synth_status.setText("⚠ Strict mode requires 1 reference build URL.")
+            return
+
+        user_traits = self._collect_user_traits() if use_custom_traits else None
+
+        self._synth_btn.setEnabled(False)
+        self._readapt_btn.setEnabled(False)
+        self._synth_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._synth_status.setText(
+            "Re-adapting Build Blueprint to your preferences..."
+            if use_custom_traits
+            else "Synthesizing Build Blueprint with Gemini..."
+        )
+
+        worker = _BlueprintSynthWorker(
+            mode=mode,
+            core_skills=skills,
+            refs=list(self._ref_builds),
+            character=self._current_character,
+            api_key=api_key,
+            model=self._config.ai.model,
+            user_traits=user_traits,
+        )
+        worker.finished_ok.connect(self._on_synth_finished)
+        worker.failed.connect(self._on_synth_failed)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_synth_finished(self, blueprint: BuildBlueprint) -> None:
+        self._synth_btn.setEnabled(True)
+        self._readapt_btn.setEnabled(True)
+        self._synth_status.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._synth_status.setText(
+            f"✓ Build Blueprint saved ({blueprint.mode.upper()} · {blueprint.traits.weapon_style}) — F5 & Side HUD updated!"
+        )
+        self._render_blueprint(blueprint)
+        self.blueprint_synthesized.emit(blueprint)
+
+    def _on_synth_failed(self, err: str) -> None:
+        self._synth_btn.setEnabled(True)
+        self._readapt_btn.setEnabled(True)
+        self._synth_status.setStyleSheet(f"color: {ACCENT_RED};")
+        self._synth_status.setText(f"⚠ Synthesis failed: {err}")
+
+    def _start_tree_db_sync(self) -> None:
+        self._tree_db_btn.setEnabled(False)
+        self._synth_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._synth_status.setText("Downloading official PoE 2 passive tree from PathOfBuilding-PoE2...")
+        worker = _TreeDbSyncWorker()
+        worker.finished_ok.connect(self._on_tree_db_synced)
+        worker.failed.connect(self._on_tree_db_failed)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_tree_db_synced(self, version: str, count: int) -> None:
+        self._tree_db_btn.setEnabled(True)
+        self._synth_status.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._synth_status.setText(
+            f"✓ Synced PoE 2 Tree DB v{version} ({count} verified notables & keystones)."
+        )
+
+    def _on_tree_db_failed(self, err: str) -> None:
+        self._tree_db_btn.setEnabled(True)
+        self._synth_status.setStyleSheet(f"color: {ACCENT_RED};")
+        self._synth_status.setText(f"⚠ Tree DB sync failed: {err}")
+
+    def _render_blueprint(self, bp: BuildBlueprint | None) -> None:
+        self._render_traits_box(bp)
+        if bp is None:
+            self._blueprint_view.setText(
+                '<span style="color:#988974;">No Build Blueprint synthesized yet.<br/><br/>'
+                "Add 1–3 reference guides (or search similar builds), then click <b>Synthesize Build Plan</b>.</span>"
+            )
+            return
+
+        parts: list[str] = []
+        mode_color = "#78C86A" if bp.mode == "flexible" else "#E0AE4F"
+        parts.append(
+            f'<span style="color:{mode_color}; font-weight:700;">[{bp.mode.upper()} MODE]</span> '
+            f'<span style="color:{TEXT_BODY};">{bp.summary}</span>'
+        )
+
+        if bp.passive_priorities:
+            parts.append(f'<br/><br/><b style="color:{TEXT_GOLD};">Passive Tree Priorities:</b>')
+            for p in bp.passive_priorities:
+                parts.append(f'<br/>◆ {p}')
+
+        if bp.verified_notables:
+            allocated_ids = (
+                set(self._current_character.passive_tree.node_ids)
+                if self._current_character
+                else set()
+            )
+            parts.append(
+                f'<br/><br/><b style="color:#E0AE4F;">Verified PoE 2 Passive Notables</b> '
+                f'<span style="color:#988974; font-size:10.5px;">(100% real PoB2 tree — copy name into PoE 2 search):</span>'
+            )
+            for node in bp.verified_notables:
+                is_alloc = node.id in allocated_ids
+                if is_alloc:
+                    parts.append(
+                        f'<br/><span style="color:{ACCENT_GREEN};"><b>✓ {node.name}</b> '
+                        f'<span style="font-size:10.5px;">({node.region}) [Allocated]</span></span>'
+                    )
+                else:
+                    parts.append(
+                        f'<br/><span style="color:#F5D27A;"><b>○ {node.name}</b></span> '
+                        f'<span style="color:#988974; font-size:10.5px;">({node.region})</span>'
+                        f' — <span style="color:#D8CBB8;">{node.reason}</span>'
+                    )
+
+        if bp.key_passive_nodes:
+            parts.append(
+                f'<br/><br/><b style="color:{TEXT_GOLD};">Passive Tree Search Keywords:</b>'
+            )
+            for node in bp.key_passive_nodes:
+                parts.append(f'<br/>◆ {node}')
+
+        if bp.slot_targets:
+            parts.append(f'<br/><br/><b style="color:{TEXT_GOLD};">Target Affixes by Slot:</b>')
+            for slot, affixes in bp.slot_targets.items():
+                parts.append(
+                    f'<br/><b style="color:#D8CBB8;">{slot}:</b> '
+                    f'<span style="color:#B9AC98;">{", ".join(affixes)}</span>'
+                )
+
+        if bp.key_uniques:
+            parts.append(
+                f'<br/><br/><b style="color:#C86A28;">Key Uniques:</b> '
+                f'<span style="color:#E5C8A6;">{", ".join(bp.key_uniques)}</span>'
+            )
+
+        self._blueprint_view.setText("".join(parts))
+
+    def _build_hotkeys_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+
+        card = QFrame()
+        card.setObjectName("SectionCard")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(16, 14, 16, 14)
+        c_lay.setSpacing(12)
+
+        title = QLabel("Single-Key Global Hotkeys (Steam Input Safe)")
+        title.setObjectName("SectionTitle")
+        c_lay.addWidget(title)
+
+        info = QLabel(
+            "Every action uses a single function/navigation key — no Alt combinations and no low-level keyboard hooks. "
+            "Pressing your Inspect key while hovering an item in PoE 2 automatically triggers item copy and opens the popup."
+        )
+        info.setObjectName("MutedText")
+        info.setWordWrap(True)
+        c_lay.addWidget(info)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self._hk_inspect = self._make_key_combo()
+        self._hk_equip = self._make_key_combo()
+        self._hk_toggle = self._make_key_combo()
+        self._hk_sync = self._make_key_combo()
+        self._hk_hud = self._make_key_combo()
+
+        form.addRow("Inspect hovered item:", self._hk_inspect)
+        form.addRow("Mark last item as equipped:", self._hk_equip)
+        form.addRow("Show / Hide Advisor window:", self._hk_toggle)
+        form.addRow("Open Build Sync tab:", self._hk_sync)
+        form.addRow("Toggle In-Game Side HUD:", self._hk_hud)
+        c_lay.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        save_hk_btn = QPushButton("Apply && Save Hotkeys")
+        save_hk_btn.clicked.connect(self._save_hotkeys)
+        btn_row.addWidget(save_hk_btn)
+
+        self._hk_feedback = QLabel("")
+        btn_row.addWidget(self._hk_feedback, 1)
+        c_lay.addLayout(btn_row)
+        c_lay.addStretch(1)
+
+        layout.addWidget(card, 1)
+        return page
+
+    def _build_logs_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+
+        card = QFrame()
+        card.setObjectName("SectionCard")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(16, 14, 16, 14)
+        c_lay.setSpacing(10)
+
+        header_row = QHBoxLayout()
+        title = QLabel("Live Activity & Diagnostic Logs")
+        title.setObjectName("SectionTitle")
+        header_row.addWidget(title)
+        header_row.addStretch(1)
+
+        clear_btn = QPushButton("Clear")
+        clear_btn.setToolTip("Clear the live log view")
+        clear_btn.clicked.connect(lambda: self._log_view.clear())
+        header_row.addWidget(clear_btn)
+
+        open_btn = QPushButton("Open app.log ↗")
+        open_btn.setToolTip(f"Open {LOG_FILE_PATH}")
+        open_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_FILE_PATH)))
+        )
+        header_row.addWidget(open_btn)
+        c_lay.addLayout(header_row)
+
+        info = QLabel(
+            f"Real-time F5 scan activity, Gemini AI latency/errors, and crash diagnostics. "
+            f"Also saved automatically to {LOG_FILE_PATH.name}."
+        )
+        info.setObjectName("MutedText")
+        info.setWordWrap(True)
+        c_lay.addWidget(info)
+
+        self._log_view = QPlainTextEdit()
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(500)
+        self._log_view.setPlaceholderText("Waiting for events... Press F5 in Path of Exile 2 to inspect an item.")
+        self._log_view.setStyleSheet(
+            "QPlainTextEdit { "
+            "background-color: #110E0B; "
+            "color: #D8CBB8; "
+            "border: 1px solid #3D3123; "
+            "border-radius: 3px; "
+            "padding: 8px; "
+            "font-family: 'Cascadia Mono', 'Consolas', monospace; "
+            "font-size: 11px; "
+            "}"
+        )
+        c_lay.addWidget(self._log_view, 1)
+
+        layout.addWidget(card, 1)
+        return page
+
+    def append_log(self, line: str) -> None:
+        if hasattr(self, "_log_view"):
+            self._log_view.appendPlainText(line)
+
+    def update_live_zone(
+        self, zone: str, area_level: int, deaths_in_zone: int, log_detected: bool
+    ) -> None:
+        if not log_detected:
+            self._char_line_zone.setText("✓ Live zone (Client.txt): not found — set path in Settings if needed")
+            return
+        lvl_txt = f" (Area Lvl {area_level})" if area_level > 0 else ""
+        deaths_txt = f" · Deaths here: {deaths_in_zone}" if deaths_in_zone > 0 else ""
+        self._char_line_zone.setText(f"✓ Live zone: {zone or '—'}{lvl_txt}{deaths_txt}")
+
+    def _update_vendor_regex_preview(self) -> None:
+        if not hasattr(self, "_vendor_preset_combo"):
+            return
+        preset = self._vendor_preset_combo.currentData() or "smart"
+        regex = generate_vendor_search(self._current_profile, self._current_gear, preset=preset)
+        self._vendor_regex_edit.setText(regex)
+        self._vendor_copy_lbl.setText(f"{len(regex)}/50")
+
+    def _copy_vendor_regex(self) -> None:
+        text = self._vendor_regex_edit.text().strip()
+        if not text:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._vendor_copy_lbl.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._vendor_copy_lbl.setText(f"✓ Copied ({len(text)}/50)")
+
+    def _track_worker(self, worker: QThread) -> None:
+        self._active_workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+
+    def _cleanup_worker(self, worker: QThread) -> None:
+        self._active_workers.discard(worker)
+        worker.deleteLater()
+
+    def wait_for_workers(self, timeout_ms: int = 500) -> None:
+        for worker in list(self._active_workers):
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+
+    def _make_key_combo(self) -> QComboBox:
+        combo = QComboBox()
+        combo.addItems(SINGLE_KEY_OPTIONS)
+        combo.setFixedWidth(150)
+        return combo
+
+    def _build_settings_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+
+        card = QFrame()
+        card.setObjectName("SectionCard")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(16, 14, 16, 14)
+        c_lay.setSpacing(11)
+
+        title = QLabel("Overlay & AI Settings")
+        title.setObjectName("SectionTitle")
+        c_lay.addWidget(title)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self._provider_combo = QComboBox()
+        self._provider_combo.addItems(["gemini", "openai", "ollama"])
+        self._provider_combo.setFixedWidth(180)
+        form.addRow("AI Provider:", self._provider_combo)
+
+        self._model_combo = QComboBox()
+        self._model_combo.setEditable(True)
+        self._model_combo.addItems(GEMINI_MODEL_OPTIONS)
+        self._model_combo.setFixedWidth(240)
+        form.addRow("AI Model:", self._model_combo)
+
+        self._gemini_key_edit = QLineEdit()
+        self._gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._gemini_key_edit.setPlaceholderText("Paste your personal GEMINI_API_KEY (saved to .env)")
+        self._gemini_key_edit.setFixedWidth(320)
+        form.addRow("Gemini API Key:", self._gemini_key_edit)
+
+        self._pos_combo = QComboBox()
+        self._pos_combo.addItems(["top_right", "top_left", "near_cursor"])
+        self._pos_combo.setFixedWidth(180)
+        form.addRow("Popup Position:", self._pos_combo)
+
+        self._autohide_spin = QSpinBox()
+        self._autohide_spin.setRange(0, 30)
+        self._autohide_spin.setSuffix(" s (0 = stay open)")
+        self._autohide_spin.setFixedWidth(180)
+        form.addRow("Popup Auto-Hide:", self._autohide_spin)
+
+        self._log_path_edit = QLineEdit()
+        self._log_path_edit.setPlaceholderText("Auto-detected Client.txt if left blank")
+        self._log_path_edit.setFixedWidth(320)
+        form.addRow("PoE 2 Client.txt:", self._log_path_edit)
+
+        c_lay.addLayout(form)
+
+        self._dev_mode_cb = QCheckBox("Dev Mode (allow clipboard & F5 testing outside Path of Exile 2)")
+        c_lay.addWidget(self._dev_mode_cb)
+
+        self._startup_win_cb = QCheckBox("Open Advisor window automatically on startup")
+        c_lay.addWidget(self._startup_win_cb)
+
+        btn_row = QHBoxLayout()
+        save_btn = QPushButton("Save Settings")
+        save_btn.clicked.connect(self._save_settings)
+        btn_row.addWidget(save_btn)
+
+        self._settings_feedback = QLabel("")
+        btn_row.addWidget(self._settings_feedback, 1)
+        c_lay.addLayout(btn_row)
+        c_lay.addStretch(1)
+
+        layout.addWidget(card, 1)
+        return page
+
+    def _build_logs_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+
+        card = QFrame()
+        card.setObjectName("SectionCard")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(16, 14, 16, 14)
+        c_lay.setSpacing(10)
+
+        header_row = QHBoxLayout()
+        title = QLabel("Live Activity & Diagnostic Logs")
+        title.setObjectName("SectionTitle")
+        header_row.addWidget(title)
+        header_row.addStretch(1)
+
+        clear_btn = QPushButton("Clear")
+        clear_btn.setToolTip("Clear the live log view")
+        clear_btn.clicked.connect(lambda: self._log_view.clear())
+        header_row.addWidget(clear_btn)
+
+        open_btn = QPushButton("Open app.log ↗")
+        open_btn.setToolTip(f"Open {LOG_FILE_PATH}")
+        open_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_FILE_PATH)))
+        )
+        header_row.addWidget(open_btn)
+        c_lay.addLayout(header_row)
+
+        info = QLabel(
+            f"Real-time F5 scan activity, Gemini AI latency/errors, and crash diagnostics. "
+            f"Also saved automatically to {LOG_FILE_PATH.name}."
+        )
+        info.setObjectName("MutedText")
+        info.setWordWrap(True)
+        c_lay.addWidget(info)
+
+        self._log_view = QPlainTextEdit()
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(500)
+        self._log_view.setPlaceholderText("Waiting for events... Press F5 in Path of Exile 2 to inspect an item.")
+        self._log_view.setStyleSheet(
+            "QPlainTextEdit { "
+            "background-color: #110E0B; "
+            "color: #D8CBB8; "
+            "border: 1px solid #3D3123; "
+            "border-radius: 3px; "
+            "padding: 8px; "
+            "font-family: 'Cascadia Mono', 'Consolas', monospace; "
+            "font-size: 11px; "
+            "}"
+        )
+        c_lay.addWidget(self._log_view, 1)
+
+        layout.addWidget(card, 1)
+        return page
+
+    def append_log(self, line: str) -> None:
+        if hasattr(self, "_log_view"):
+            self._log_view.appendPlainText(line)
+
+    def update_live_zone(
+        self, zone: str, area_level: int, deaths_in_zone: int, log_detected: bool
+    ) -> None:
+        if not log_detected:
+            self._char_line_zone.setText("✓ Live zone (Client.txt): not found — set path in Settings if needed")
+            return
+        lvl_txt = f" (Area Lvl {area_level})" if area_level > 0 else ""
+        deaths_txt = f" · Deaths here: {deaths_in_zone}" if deaths_in_zone > 0 else ""
+        self._char_line_zone.setText(f"✓ Live zone: {zone or '—'}{lvl_txt}{deaths_txt}")
+
+    def _update_vendor_regex_preview(self) -> None:
+        if not hasattr(self, "_vendor_preset_combo"):
+            return
+        preset = self._vendor_preset_combo.currentData() or "smart"
+        regex = generate_vendor_search(self._current_profile, self._current_gear, preset=preset)
+        self._vendor_regex_edit.setText(regex)
+        self._vendor_copy_lbl.setText(f"{len(regex)}/50")
+
+    def _copy_vendor_regex(self) -> None:
+        text = self._vendor_regex_edit.text().strip()
+        if not text:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._vendor_copy_lbl.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._vendor_copy_lbl.setText(f"✓ Copied ({len(text)}/50)")
+
+    def _track_worker(self, worker: QThread) -> None:
+        self._active_workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+
+    def _cleanup_worker(self, worker: QThread) -> None:
+        self._active_workers.discard(worker)
+        worker.deleteLater()
+
+    def wait_for_workers(self, timeout_ms: int = 500) -> None:
+        for worker in list(self._active_workers):
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+
+    def refresh_profiles(self, profiles: list[str], active_profile: str) -> None:
+        self._profile_combo.blockSignals(True)
+        self._profile_combo.clear()
+        self._profile_combo.addItems(profiles)
+        idx = self._profile_combo.findText(active_profile)
+        if idx >= 0:
+            self._profile_combo.setCurrentIndex(idx)
+        self._profile_combo.blockSignals(False)
+        self._del_prof_btn.setEnabled(len(profiles) > 1)
+
+    def _on_profile_combo_changed(self, name: str) -> None:
+        if name:
+            self.profile_switched.emit(name)
+
+    def _prompt_new_profile(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "New Character Profile",
+            "Enter a name for the new character profile (e.g. Dervorin, Stormweaver):",
+        )
+        if ok and name.strip():
+            self.profile_created.emit(name.strip())
+
+    def _prompt_rename_profile(self) -> None:
+        current = self._profile_combo.currentText()
+        if not current:
+            return
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Character Profile",
+            f"Enter a new name for '{current}':",
+            text=current,
+        )
+        if not ok or not new_name.strip():
+            return
+        self.profile_renamed.emit(current, new_name.strip())
+
+    def show_warning(self, title: str, message: str) -> None:
+        QMessageBox.warning(self, title, message)
+
+    def _prompt_delete_profile(self) -> None:
+        current = self._profile_combo.currentText()
+        if not current:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Character Profile",
+            f"Delete profile '{current}' and its saved gear?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.profile_deleted.emit(current)
+
+    # ---------------- Live Build & Gear Refresh ----------------
+
+    def refresh_build_view(
+        self,
+        profile: BuildProfile | None,
+        gear: EquippedGearState,
+        blueprint: BuildBlueprint | None = None,
+        upgrade_goals: list[str] | None = None,
+    ) -> None:
+        self._current_profile = profile
+        self._current_gear = gear
+        self._update_vendor_regex_preview()
+        # Sync Blueprint & Reference Guides
+        if blueprint is not None:
+            self._ref_builds = list(blueprint.reference_builds)
+            idx = self._mode_combo.findData(blueprint.mode)
+            if idx >= 0:
+                self._mode_combo.blockSignals(True)
+                self._mode_combo.setCurrentIndex(idx)
+                self._mode_combo.blockSignals(False)
+        else:
+            self._ref_builds = []
+        self._render_reference_builds()
+        self._render_blueprint(blueprint)
+        # Update Gear Table
+        for row_idx, slot in enumerate(CANONICAL_SLOTS):
+            eq = gear.slots.get(slot)
+            self._gear_table.setItem(row_idx, 0, QTableWidgetItem(slot))
+            if eq is None:
+                self._gear_table.setItem(row_idx, 1, QTableWidgetItem("—"))
+                self._gear_table.setItem(row_idx, 2, QTableWidgetItem("—"))
+                self._gear_table.setItem(row_idx, 3, QTableWidgetItem("Empty slot"))
+                self._gear_table.setItem(row_idx, 4, QTableWidgetItem("0"))
+                self._gear_table.removeCellWidget(row_idx, 5)
+                self._gear_table.setItem(row_idx, 5, QTableWidgetItem(""))
+                continue
+
+            item = eq.item
+            st = eq.stats
+            summary_parts: list[str] = []
+            if item.weapon and item.weapon.total_dps > 0:
+                summary_parts.append(f"DPS {item.weapon.total_dps:.0f}")
+            if st.max_life:
+                summary_parts.append(f"+{st.max_life} Life")
+            res_bits = []
+            if st.fire_res:
+                res_bits.append(f"F:{st.fire_res}%")
+            if st.cold_res:
+                res_bits.append(f"C:{st.cold_res}%")
+            if st.lightning_res:
+                res_bits.append(f"L:{st.lightning_res}%")
+            if st.chaos_res:
+                res_bits.append(f"Ch:{st.chaos_res}%")
+            if res_bits:
+                summary_parts.append(" ".join(res_bits))
+            if st.movement_speed:
+                summary_parts.append(f"+{st.movement_speed}% MS")
+
+            self._gear_table.setItem(row_idx, 1, QTableWidgetItem(item.display_title))
+            self._gear_table.setItem(row_idx, 2, QTableWidgetItem(str(item.item_level or "—")))
+            self._gear_table.setItem(
+                row_idx, 3, QTableWidgetItem(" · ".join(summary_parts) or "—")
+            )
+            self._gear_table.setItem(row_idx, 4, QTableWidgetItem(f"{eq.slot_score:.0f}"))
+
+            rm_btn = QPushButton("Remove")
+            rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm_btn.setToolTip(f"Clear {slot}")
+            rm_btn.setStyleSheet(
+                "QPushButton { background-color: #361C19; color: #F2A7A0; "
+                "border: 1px solid #6E332D; border-radius: 2px; padding: 2px 6px; "
+                "font-family: 'Segoe UI', sans-serif; font-size: 10.5px; }"
+                "QPushButton:hover { background-color: #542722; color: #FFFFFF; border-color: #B54A42; }"
+            )
+            rm_btn.clicked.connect(lambda _checked=False, s=slot: self.slot_clear_requested.emit(s))
+            self._gear_table.setCellWidget(row_idx, 5, rm_btn)
+
+        if profile is None:
+            self._current_character = None
+            self._char_line_1.setText("✓ No build synced yet — open My Gear to import PoB2")
+            self._char_line_2.setText(f"✓ Gear: {len(gear.slots)} slots tracked")
+            self._char_line_3.setText("✓ Resistances: —")
+            self._char_line_4.setText("✓ Attribute margins: —")
+            self._passive_points_lbl.setText("0 Passive Points")
+            self._passive_meta.setText("Tree version: —  •  Snapshot hash: —")
+            self._archetype_edit.setText("")
+            self._skills_list.clear()
+            self._skill_checkboxes.clear()
+            self._skills_saved_lbl.setText("Saved skills: none yet")
+            self._char_line_5.setText("✓ Core skills: —")
+            self._upgrades_label.setText(
+                f'<span style="color:{ACCENT_AMBER};">▲ Import a Path of Building 2 code in <b>My Gear</b> '
+                "or equip items in-game with F5 → F6.</span>"
+            )
+            return
+
+        # Update Home Character Summary
+        ch = profile.character
+        self._current_character = ch
+        asc = f" · {ch.ascendancy}" if ch.ascendancy else ""
+        ai_tag = " (Gemini profile)" if profile.ai_synthesized else " (local profile)"
+        self._char_line_1.setText(
+            f"✓ {ch.name} · {ch.char_class}{asc} · Lvl {ch.level}  [{ch.archetype}]{ai_tag}"
+        )
+        self._char_line_2.setText(f"✓ Gear: {len(gear.slots)} slots tracked (hash {profile.profile_hash[:8]})")
+
+        rt = profile.res_totals
+        self._char_line_3.setText(
+            f"✓ Resistances: Fire {rt.get('fire', 0)}% · Cold {rt.get('cold', 0)}% · "
+            f"Lightning {rt.get('lightning', 0)}% · Chaos {rt.get('chaos', 0)}%"
+        )
+
+        am = profile.attr_margins
+        self._char_line_4.setText(
+            f"✓ Attribute margins vs reqs: Str {am.get('str', 0):+d} · "
+            f"Dex {am.get('dex', 0):+d} · Int {am.get('int', 0):+d}"
+        )
+
+        # Update Build & Guides Tab (Passive points + Core Skills + Class selector)
+        pt = ch.passive_tree
+        ver = pt.tree_version or "—"
+        thash = pt.tree_hash or "—"
+        self._passive_points_lbl.setText(f"{pt.node_count} Passive Points Allocated")
+        self._passive_meta.setText(f"Tree version: {ver}  •  Snapshot hash: {thash}")
+        self._archetype_edit.setText(ch.archetype)
+        self._set_combo_text(self._class_skill_combo, ch.char_class)
+
+        self._skills_list.clear()
+        self._skill_checkboxes.clear()
+        for sk in ch.skills:
+            self._add_skill_row(sk, checked=True)
+
+        prof_name = self._profile_combo.currentText() or "default"
+        sk_preview = ", ".join(ch.skills) if ch.skills else "none"
+        self._skills_saved_lbl.setStyleSheet(f"color: {ACCENT_GREEN if ch.skills else '#988974'};")
+        self._skills_saved_lbl.setText(f"Saved on profile '{prof_name}': {sk_preview}")
+        self._char_line_5.setText(f"✓ Core skills: {sk_preview}")
+
+        # Update Next Up / Upgrade Goals (combine live res/attr notes + Blueprint slot goals)
+        lines: list[str] = []
+        if upgrade_goals:
+            for g in upgrade_goals:
+                lines.append(f'<span style="color:{TEXT_GOLD};">★ {g}</span>')
+        for note in profile.upgrade_notes[:2]:
+            lines.append(f'<span style="color:{ACCENT_AMBER};">▲ {note}</span>')
+        if not lines:
+            lines.append(
+                f'<span style="color:{ACCENT_GREEN};">✓ Resistances capped and attribute margins healthy!</span>'
+            )
+        self._upgrades_label.setText("<br/>".join(lines))
+
+    # ---------------- Build Import Actions ----------------
+
+    def _start_build_import(self) -> None:
+        raw = self._import_input.text().strip()
+        if not raw:
+            self._import_status.setStyleSheet(f"color: {ACCENT_RED};")
+            self._import_status.setText("⚠ Paste a PoB2 code, pobb.in link, or poe.ninja URL first.")
+            return
+
+        self._import_btn.setEnabled(False)
+        self._import_status.setStyleSheet(f"color: {ACCENT_AMBER};")
+        self._import_status.setText("Importing build and synthesizing profile...")
+
+        worker = _BuildImportWorker(raw)
+        worker.finished_ok.connect(self._on_import_finished)
+        worker.failed.connect(self._on_import_failed)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_import_finished(self, result: BuildImportResult) -> None:
+        self._import_btn.setEnabled(True)
+        self._import_input.clear()
+        self._import_status.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._import_status.setText(
+            f"✓ Imported {result.character.name} ({len(result.equipped_items)} slots) — profile updated!"
+        )
+        self.build_imported.emit(result)
+
+    def _on_import_failed(self, err_msg: str) -> None:
+        self._import_btn.setEnabled(True)
+        self._import_status.setStyleSheet(f"color: {ACCENT_RED};")
+        self._import_status.setText(f"⚠ Import failed: {err_msg}")
+
+    # ---------------- State Sync & Config Actions ----------------
+
+    def _sync_ui_from_config(self) -> None:
+        hk = self._config.hotkeys
+        self._armed_label.setText(f"Overlay armed: hover an item and press {hk.inspect_item}")
+        self._qk_inspect.setText(hk.inspect_item)
+        self._qk_equip.setText(hk.mark_equipped)
+        self._qk_toggle.setText(hk.toggle_window)
+        self._qk_sync.setText(hk.sync_build)
+        self._qk_hud.setText(hk.toggle_hud)
+
+        self._set_combo_text(self._hk_inspect, hk.inspect_item)
+        self._set_combo_text(self._hk_equip, hk.mark_equipped)
+        self._set_combo_text(self._hk_toggle, hk.toggle_window)
+        self._set_combo_text(self._hk_sync, hk.sync_build)
+        self._set_combo_text(self._hk_hud, hk.toggle_hud)
+
+        self._set_combo_text(self._provider_combo, self._config.ai.provider)
+        self._model_combo.setCurrentText(self._config.ai.model)
+        self._gemini_key_edit.setText(get_gemini_api_key())
+        self._set_combo_text(self._pos_combo, self._config.overlay.popup_position)
+        self._autohide_spin.setValue(self._config.overlay.auto_hide_ms // 1000)
+        self._log_path_edit.setText(self._config.poe2_log_path)
+        self._dev_mode_cb.setChecked(self._config.dev_mode)
+        self._startup_win_cb.setChecked(self._config.overlay.open_window_on_startup)
+
+        self._opacity_slider.blockSignals(True)
+        self._opacity_slider.setValue(int(round(self._config.overlay.window_opacity * 100)))
+        self._opacity_slider.blockSignals(False)
+
+        mode_txt = "ON (triggers anywhere)" if self._config.dev_mode else "OFF (Path of Exile 2 only)"
+        key_txt = "configured" if get_gemini_api_key() else "not set yet"
+        self._char_line_6.setText(
+            f"✓ Dev Mode: {mode_txt}  •  Gemini key: {key_txt}"
+        )
+
+    @staticmethod
+    def _set_combo_text(combo: QComboBox, value: str) -> None:
+        idx = combo.findText(value, Qt.MatchFlag.MatchFixedString)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def set_hotkey_status(self, results: dict[str, bool]) -> None:
+        failed = [name for name, ok in results.items() if not ok]
+        if not failed:
+            self._hk_feedback.setStyleSheet(f"color: {ACCENT_GREEN};")
+            self._hk_feedback.setText("✓ All hotkeys registered and saved.")
+        else:
+            self._hk_feedback.setStyleSheet(f"color: {ACCENT_RED};")
+            self._hk_feedback.setText(f"⚠ Could not register: {', '.join(failed)} (already in use?)")
+
+    def _save_hotkeys(self) -> None:
+        chosen = [
+            self._hk_inspect.currentText(),
+            self._hk_equip.currentText(),
+            self._hk_toggle.currentText(),
+            self._hk_sync.currentText(),
+            self._hk_hud.currentText(),
+        ]
+        if len(set(chosen)) != len(chosen):
+            self._hk_feedback.setStyleSheet(f"color: {ACCENT_RED};")
+            self._hk_feedback.setText("⚠ Each action must use a different key.")
+            return
+
+        self._config.hotkeys.inspect_item = chosen[0]
+        self._config.hotkeys.mark_equipped = chosen[1]
+        self._config.hotkeys.toggle_window = chosen[2]
+        self._config.hotkeys.sync_build = chosen[3]
+        self._config.hotkeys.toggle_hud = chosen[4]
+        self._config.save()
+        self._sync_ui_from_config()
+        self.config_updated.emit(self._config)
+
+    def _save_settings(self) -> None:
+        self._config.ai.provider = self._provider_combo.currentText()  # type: ignore[assignment]
+        self._config.ai.model = self._model_combo.currentText().strip() or "gemini-3.5-flash-lite"
+        self._config.overlay.popup_position = self._pos_combo.currentText()  # type: ignore[assignment]
+        self._config.overlay.auto_hide_ms = self._autohide_spin.value() * 1000
+        self._config.poe2_log_path = self._log_path_edit.text().strip()
+        self._config.dev_mode = self._dev_mode_cb.isChecked()
+        self._config.overlay.open_window_on_startup = self._startup_win_cb.isChecked()
+        self._config.save()
+
+        key_val = self._gemini_key_edit.text().strip()
+        if key_val != get_gemini_api_key():
+            save_gemini_api_key(key_val)
+
+        self._sync_ui_from_config()
+        self._settings_feedback.setStyleSheet(f"color: {ACCENT_GREEN};")
+        self._settings_feedback.setText("✓ Settings & API key saved.")
+        self.config_updated.emit(self._config)
+
+    def _on_opacity_changed(self, value: int) -> None:
+        op = value / 100.0
+        self.setWindowOpacity(op)
+        self._config.overlay.window_opacity = op
+        self._config.save()
+
+    # ---------------- Frameless Dragging ----------------
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 44:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self.isVisible():
+            self._config.overlay.window_width = self.width()
+            self._config.overlay.window_height = self.height()
+            self._config.save()
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        """Allow native Windows edge/corner resizing on our frameless gothic window (DPI-safe)."""
+        if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0084:  # WM_NCHITTEST
+                border = 7
+                # Use Qt's DPI-aware logical cursor coordinates instead of raw physical lParam pixels
+                pt = self.mapFromGlobal(QCursor.pos())
+                w, h = self.width(), self.height()
+
+                if 0 <= pt.x() <= w and 0 <= pt.y() <= h:
+                    left = pt.x() < border
+                    right = pt.x() > w - border
+                    top = pt.y() < border
+                    bottom = pt.y() > h - border
+
+                    if top and left:
+                        return True, 13  # HTTOPLEFT
+                    if top and right:
+                        return True, 14  # HTTOPRIGHT
+                    if bottom and left:
+                        return True, 16  # HTBOTTOMLEFT
+                    if bottom and right:
+                        return True, 17  # HTBOTTOMRIGHT
+                    if left:
+                        return True, 10  # HTLEFT
+                    if right:
+                        return True, 11  # HTRIGHT
+                    if top:
+                        return True, 12  # HTTOP
+                    if bottom:
+                        return True, 15  # HTBOTTOM
+        return super().nativeEvent(eventType, message)
