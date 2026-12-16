@@ -2,10 +2,10 @@
 .SYNOPSIS
     Builds and packages a clean Windows release zip + SHA-256 checksum for GitHub Releases.
 .EXAMPLE
-    .\release\prepare_release.ps1 -Version "1.0.0"
+    .\release\prepare_release.ps1 -Version "1.1.0"
 #>
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.1.0"
 )
 
 $ErrorActionPreference = "Stop"
