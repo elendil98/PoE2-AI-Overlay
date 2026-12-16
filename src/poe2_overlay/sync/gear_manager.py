@@ -10,6 +10,14 @@ from pathlib import Path
 from typing import Optional
 
 from poe2_overlay.config import DATA_DIR
+from poe2_overlay.core.io_utils import atomic_write_text, backup_corrupt_file
+from poe2_overlay.core.item_taxonomy import (
+    CASTER_DISPLAY,
+    ONE_HAND_DISPLAY,
+    RANGED_DISPLAY,
+    SHIELD_DISPLAY,
+    TWO_HAND_DISPLAY,
+)
 from poe2_overlay.core.models import (
     CANONICAL_SLOTS,
     BuildBlueprint,
@@ -68,7 +76,9 @@ def _compute_profile_hash(profile: BuildProfile, gear: EquippedGearState) -> str
     payload = {
         "char": profile.character.model_dump(),
         "weights": profile.stat_weights,
+        "weapon_constraints": profile.weapon_constraints.model_dump(),
         "res_gaps": profile.res_gaps,
+        "attr_totals": profile.attr_totals,
         "attr_margins": profile.attr_margins,
         "slots": {k: v.item.item_hash for k, v in sorted(gear.slots.items())},
     }
@@ -205,8 +215,8 @@ class GearManager:
                 return EquippedGearState.model_validate_json(
                     self.gear_path.read_text(encoding="utf-8")
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                backup_corrupt_file(self.gear_path, str(exc))
         return EquippedGearState()
 
     def _load_profile(self) -> Optional[BuildProfile]:
@@ -215,8 +225,8 @@ class GearManager:
                 return BuildProfile.model_validate_json(
                     self.profile_path.read_text(encoding="utf-8")
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                backup_corrupt_file(self.profile_path, str(exc))
         return None
 
     def _load_blueprint(self) -> Optional[BuildBlueprint]:
@@ -225,23 +235,16 @@ class GearManager:
                 return BuildBlueprint.model_validate_json(
                     self.blueprint_path.read_text(encoding="utf-8")
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                backup_corrupt_file(self.blueprint_path, str(exc))
         return None
 
     def save(self) -> None:
-        self.gear_path.parent.mkdir(parents=True, exist_ok=True)
-        self.gear_path.write_text(self.gear.model_dump_json(indent=2), encoding="utf-8")
+        atomic_write_text(self.gear_path, self.gear.model_dump_json(indent=2))
         if self.profile is not None:
-            self.profile_path.parent.mkdir(parents=True, exist_ok=True)
-            self.profile_path.write_text(
-                self.profile.model_dump_json(indent=2), encoding="utf-8"
-            )
+            atomic_write_text(self.profile_path, self.profile.model_dump_json(indent=2))
         if self.blueprint is not None:
-            self.blueprint_path.parent.mkdir(parents=True, exist_ok=True)
-            self.blueprint_path.write_text(
-                self.blueprint.model_dump_json(indent=2), encoding="utf-8"
-            )
+            atomic_write_text(self.blueprint_path, self.blueprint.model_dump_json(indent=2))
 
     def apply_blueprint(self, blueprint: BuildBlueprint) -> BuildBlueprint:
         """Save a synthesized BuildBlueprint and merge its weights, skills & weapon constraints into BuildProfile."""
@@ -258,11 +261,11 @@ class GearManager:
 
         # Apply weapon_style constraint so Tier 1 F5 scoring strictly respects 2H vs 1H vs Bow vs Caster
         ws = (blueprint.traits.weapon_style or "").lower()
-        two_h = ["Two Hand Swords", "Two Hand Maces", "Two Hand Axes", "Quarterstaves", "Talismans"]
-        one_h = ["One Hand Swords", "One Hand Maces", "One Hand Axes", "Spears", "Flails", "Claws", "Daggers", "Traps"]
-        shields = ["Shields", "Tower Shields", "Crest Shields", "Targes", "Bucklers"]
-        ranged = ["Bows", "Crossbows", "Quivers"]
-        caster = ["Wands", "Sceptres", "Staves", "Foci", "Focus"]
+        two_h = list(TWO_HAND_DISPLAY)
+        one_h = list(ONE_HAND_DISPLAY)
+        shields = list(SHIELD_DISPLAY)
+        ranged = list(RANGED_DISPLAY)
+        caster = list(CASTER_DISPLAY)
         w1 = self.gear.slots.get("Weapon 1")
         w1_cls = w1.item.item_class if w1 else ""
         if "two" in ws or "2h" in ws:
@@ -291,22 +294,23 @@ class GearManager:
     def get_upgrade_goals(self, limit: int = 3) -> list[str]:
         """Return top actionable build-aware upgrade goals for the In-Game HUD and Home (0 tokens)."""
         goals: list[str] = []
-        if self.profile is None:
+        profile = self.profile
+        if profile is None:
             return goals
 
         # 1. Most urgent resistance gap
         worst_res = min(
             ("fire", "cold", "lightning"),
-            key=lambda e: self.profile.res_gaps.get(e, 0),
+            key=lambda e: profile.res_gaps.get(e, 0),
         )
-        worst_gap = self.profile.res_gaps.get(worst_res, 0)
+        worst_gap = profile.res_gaps.get(worst_res, 0)
         if worst_gap < 0:
-            cur = self.profile.res_totals.get(worst_res, 0)
+            cur = profile.res_totals.get(worst_res, 0)
             goals.append(f"{worst_res.capitalize()} Res {cur}% ({worst_gap}%) — cap on Ring/Belt/Rune")
 
         # 2. Weakest equipped slots paired with Blueprint slot_targets if available
         bp_targets = self.blueprint.slot_targets if self.blueprint else {}
-        for slot in self.profile.weakest_slots:
+        for slot in profile.weakest_slots:
             if len(goals) >= limit:
                 break
             targets = bp_targets.get(slot)

@@ -31,8 +31,16 @@ _RE_ADV_MOD_HEADER = re.compile(
     r"^\{\s*(Prefix|Suffix|Implicit|Unique|Rune|Enchant|Crafted|Fractured|Desecrated)\s+Modifier\b.*?\}$",
     re.IGNORECASE,
 )
-# Strips roll ranges like '61(60-70)' -> '61' or '70(68-74)%' -> '70%'
-_RE_ROLL_RANGE = re.compile(r"(\d+(?:\.\d+)?)\(\d+(?:\.\d+)?-\d+(?:\.\d+)?\)")
+# Strips roll ranges like '61(60-70)' -> '61', '70(68-74)%' -> '70%', '2,30(2,00-2,50)' -> '2,30'
+_RE_ROLL_RANGE = re.compile(r"(\d+(?:[.,]\d+)?)\(\d+(?:[.,]\d+)?-\d+(?:[.,]\d+)?\)")
+# Strips inline PoE 2 formatting tags that appear inside stat/property/mod lines
+_RE_INLINE_TAGS = re.compile(
+    r"\s*\((?:augmented|unmet|unscalable value|scourge|bonded|mutated|sanctified)\)",
+    re.IGNORECASE,
+)
+# Normalizes European decimal commas like '2,30' -> '2.30' (never touches thousands like '1,250' followed by 3 digits)
+_RE_EU_DECIMAL = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
+_RE_MULTI_SPACE = re.compile(r"[ \t]{2,}")
 
 _MOD_TAG_PATTERNS: list[tuple[re.Pattern[str], ModType]] = [
     (re.compile(r"\s*\(implicit\)\s*$", re.IGNORECASE), ModType.IMPLICIT),
@@ -110,8 +118,20 @@ def _looks_like_flavor_text(lines: list[str]) -> bool:
     return True
 
 
+def sanitize_poe2_line(text: str) -> str:
+    """Single canonical sanitizer for PoE 2 clipboard lines (strips inline tags, roll ranges, EU commas)."""
+    if not text:
+        return ""
+    cleaned = text.replace("\u200b", "").replace("\ufeff", "")
+    cleaned = _RE_ROLL_RANGE.sub(r"\1", cleaned)
+    cleaned = _RE_INLINE_TAGS.sub("", cleaned)
+    cleaned = _RE_EU_DECIMAL.sub(".", cleaned)
+    cleaned = _RE_MULTI_SPACE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
 def _clean_roll_ranges(text: str) -> str:
-    return _RE_ROLL_RANGE.sub(r"\1", text).strip()
+    return sanitize_poe2_line(text)
 
 
 def _parse_mod_line(
@@ -286,7 +306,8 @@ def parse_poe2_item(raw_text: str) -> Optional[ParsedItem]:
                 break
 
         if is_stats_section:
-            for line in sec:
+            for raw_line in sec:
+                line = sanitize_poe2_line(raw_line)
                 if line.startswith("Quality:"):
                     m = _RE_QUALITY.match(line)
                     if m:

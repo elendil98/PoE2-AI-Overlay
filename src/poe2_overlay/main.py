@@ -12,11 +12,27 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from poe2_overlay import __version__
+from poe2_overlay.ai.prompts import build_profile_snapshot
 from poe2_overlay.config import APP_ICON_PATH, AppConfig, get_gemini_api_key
+from poe2_overlay.core.anomalies_log import (
+    ScanSnapshotRecord,
+    compute_scan_id,
+    count_unjudged_scans,
+    ensure_anomalies_log,
+    ensure_scan_history_log,
+    record_scan_snapshot,
+)
 from poe2_overlay.core.evaluator import ItemEvaluator
 from poe2_overlay.core.item_parser import parse_poe2_item
+from poe2_overlay.core.local_rules import RULES_VERSION
 from poe2_overlay.core.logging_setup import QtLogBridge, setup_logging
-from poe2_overlay.core.models import BuildBlueprint, EvalResult, ParsedItem, Verdict
+from poe2_overlay.core.models import (
+    BuildBlueprint,
+    EvalResult,
+    ItemRarity,
+    ParsedItem,
+    Verdict,
+)
 from poe2_overlay.sync.gear_manager import GearManager
 from poe2_overlay.sync.log_watcher import ClientLogWatcher
 from poe2_overlay.sync.pob_importer import BuildImportResult
@@ -24,6 +40,7 @@ from poe2_overlay.sync.vendor_search import generate_vendor_search
 from poe2_overlay.ui.hud_panel import SideHudPanel
 from poe2_overlay.ui.main_window import AdvisorMainWindow
 from poe2_overlay.ui.popup_widget import ItemPopupWidget
+from poe2_overlay.ui.workers import AIJudgeQueueWorker, AIJudgeTask
 from poe2_overlay.win32.clipboard import ClipboardMonitor
 from poe2_overlay.win32.hotkeys import GlobalHotkeyManager, send_ctrl_c
 from poe2_overlay.win32.window_utils import is_poe2_foreground
@@ -52,7 +69,7 @@ def _load_app_icon() -> QIcon:
 
 
 class _AIEvalWorker(QThread):
-    completed = Signal(object, object)  # (ParsedItem, EvalResult)
+    completed = Signal(object, object, object)  # (ParsedItem, EvalResult, target_slot)
 
     def __init__(
         self,
@@ -73,7 +90,7 @@ class _AIEvalWorker(QThread):
             target_slot=self._target_slot,
             fallback_result=self._fallback,
         )
-        self.completed.emit(self._item, final_result)
+        self.completed.emit(self._item, final_result, self._target_slot)
 
 
 class _CraftAdviceWorker(QThread):
@@ -105,8 +122,13 @@ class OverlayApp:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._active_workers: set[QThread] = set()
+        self._judged_keys: set[tuple[str, str]] = set()
+        self._judge_queue: AIJudgeQueueWorker | None = None
         self.log_bridge = QtLogBridge()
         setup_logging(self.log_bridge)
+        if self._effective_judge_mode() != "off":
+            ensure_anomalies_log()
+            ensure_scan_history_log()
 
         self.gear_manager = GearManager(active_profile=config.active_profile)
         self.evaluator = ItemEvaluator(config, self.gear_manager)
@@ -230,7 +252,7 @@ class OverlayApp:
     def _on_copy_smart_vendor_regex(self) -> None:
         regex = generate_vendor_search(self.gear_manager.profile, self.gear_manager.gear, preset="smart")
         app = QApplication.instance()
-        if app is not None and regex:
+        if isinstance(app, QApplication) and regex:
             app.clipboard().setText(regex)
             logger.info("Copied Smart Vendor Regex (%d/50 chars): %s", len(regex), regex)
 
@@ -240,7 +262,7 @@ class OverlayApp:
     def _setup_tray(self) -> None:
         app_icon = _load_app_icon()
         app = QApplication.instance()
-        if app is not None:
+        if isinstance(app, QApplication):
             app.setWindowIcon(app_icon)
         self.main_window.setWindowIcon(app_icon)
 
@@ -300,7 +322,15 @@ class OverlayApp:
             self._show_main_window()
 
     def _on_config_updated(self, new_config: AppConfig) -> None:
+        prev_judge_model = self.config.ai_judge_model
         self.config = new_config
+        if (
+            self._judge_queue is not None
+            and self._judge_queue.is_paused
+            and new_config.ai_judge_model != prev_judge_model
+        ):
+            self._judge_queue.resume()
+            logger.info("AI Judge resumed with model '%s'", new_config.ai_judge_model)
         self.evaluator.update_config(new_config)
         self.clipboard_monitor.set_dev_mode(new_config.dev_mode)
         self.popup.update_config(
@@ -312,12 +342,9 @@ class OverlayApp:
         self._apply_hotkeys()
 
     def _on_build_imported(self, imported: BuildImportResult) -> None:
-        api_key = get_gemini_api_key() if self.config.ai.provider == "gemini" else ""
-        self.gear_manager.import_build(
-            imported,
-            gemini_api_key=api_key,
-            gemini_model=self.config.ai.model,
-        )
+        # Never block the Qt UI thread with a synchronous Gemini call; local heuristic import is <5ms
+        # and users synthesize AI blueprints off-thread via Build & Guides!
+        self.gear_manager.import_build(imported, gemini_api_key="")
         self._refresh_all_views()
 
     def _on_build_focus_updated(self, archetype: str, active_skills: list[str]) -> None:
@@ -430,6 +457,7 @@ class OverlayApp:
             )
             self.popup.show_item(item, outcome.result)
             self._refresh_all_views()
+            self._maybe_start_ai_judge(item, outcome.result, outcome.target_slot)
             return
 
         # Show instant non-blocking "Analyzing..." state while Tier 2 AI runs in background
@@ -461,7 +489,9 @@ class OverlayApp:
         self._active_workers.add(worker)
         worker.start()
 
-    def _on_ai_eval_completed(self, item: ParsedItem, result: EvalResult) -> None:
+    def _on_ai_eval_completed(
+        self, item: ParsedItem, result: EvalResult, target_slot: str | None = None
+    ) -> None:
         logger.info(
             "AI result [%s, %d tok]: %s — %s",
             result.source,
@@ -472,6 +502,105 @@ class OverlayApp:
         if self.popup.current_item and self.popup.current_item.item_hash == item.item_hash:
             self.popup.show_item(item, result)
         self._refresh_all_views()
+        self._maybe_start_ai_judge(item, result, target_slot)
+
+    def _effective_judge_mode(self) -> str:
+        if self.config.ai_judge_mode in ("recorder", "live"):
+            return self.config.ai_judge_mode
+        return "live" if self.config.ai_judge_enabled else "off"
+
+    def _maybe_start_ai_judge(
+        self,
+        item: ParsedItem,
+        result: EvalResult,
+        target_slot: str | None,
+    ) -> None:
+        """Record non-trivial evaluations to scan_history.jsonl and optionally queue Live AI Judge."""
+        mode = self._effective_judge_mode()
+        if mode == "off":
+            return
+        profile = self.gear_manager.profile
+        if profile is None:
+            return
+        if item.unidentified or item.rarity in (
+            ItemRarity.CURRENCY,
+            ItemRarity.GEM,
+            ItemRarity.QUEST,
+        ):
+            return
+        if result.verdict in (Verdict.EQUIPPED, Verdict.INFO):
+            return
+
+        # Quota & signal filter: record/judge only non-trivial evaluations
+        # (1) Any Tier 2 AI decision, (2) build-compatible Rare/Unique, (3) Magic promoted to CRAFT
+        is_tier2_ai = result.source.startswith("ai:")
+        is_compat_rare_unique = (
+            item.rarity in (ItemRarity.RARE, ItemRarity.UNIQUE) and target_slot is not None
+        )
+        is_magic_craft = item.rarity == ItemRarity.MAGIC and result.verdict == Verdict.CRAFT
+        if not (is_tier2_ai or is_compat_rare_unique or is_magic_craft):
+            return
+
+        equipped_slot = self.gear_manager.gear.slots.get(target_slot) if target_slot else None
+        raw_txt = (item.raw_text or "").strip() or item.display_title
+        eq_txt: str | None = None
+        if equipped_slot is not None:
+            eq_txt = (equipped_slot.item.raw_text or "").strip() or (
+                f"{equipped_slot.item.display_title} ({equipped_slot.item.item_class})"
+            )
+
+        # Always record to Flight Recorder (0 tokens, deduplicated by scan_id)
+        eval_source = "ai" if is_tier2_ai else "local"
+        snap = ScanSnapshotRecord(
+            scan_id=compute_scan_id(raw_txt, eq_txt, RULES_VERSION),
+            rules_version=RULES_VERSION,
+            primary_model=self.config.ai.model,
+            eval_source=eval_source,
+            target_slot=target_slot,
+            raw_item_text=raw_txt,
+            equipped_item_text=eq_txt,
+            profile_snapshot=build_profile_snapshot(profile),
+            tool_verdict=result.verdict.value,
+            tool_badge=result.comparison_badge,
+            tool_reason=result.summary,
+            judged_by=None,
+        )
+        if record_scan_snapshot(snap):
+            self.main_window.update_pending_scans_count(count_unjudged_scans())
+
+        # In Offline Recorder mode, stop here (0 API calls during gameplay!)
+        if mode != "live":
+            return
+        if self._judge_queue is not None and self._judge_queue.is_paused:
+            return
+        api_key = get_gemini_api_key()
+        if not api_key:
+            return
+        # Deduplicate within the same session/profile state so repeated F5 scans don't spam the Judge
+        judge_key = (item.item_hash, profile.profile_hash)
+        if judge_key in self._judged_keys:
+            return
+        self._judged_keys.add(judge_key)
+
+        if self._judge_queue is None:
+            self._judge_queue = AIJudgeQueueWorker()
+            self._judge_queue.anomaly_logged.connect(self.main_window.update_anomaly_count)
+            self._judge_queue.start()
+        elif not self._judge_queue.isRunning():
+            self._judge_queue.start()
+
+        self._judge_queue.enqueue(
+            AIJudgeTask(
+                item=item,
+                equipped_slot=equipped_slot,
+                profile=profile,
+                result=result,
+                target_slot=target_slot,
+                api_key=api_key,
+                primary_model=self.config.ai.model,
+                judge_model=self.config.ai_judge_model,
+            )
+        )
 
     def _on_craft_advice_requested(self, item: ParsedItem) -> None:
         logger.info("Craft Advice [F6] requested for equipped item: %s", item.display_title)
@@ -485,6 +614,7 @@ class OverlayApp:
             )
             self.popup.show_item(item, outcome.result)
             self._refresh_all_views()
+            self._maybe_start_ai_judge(item, outcome.result, outcome.target_slot)
             return
 
         loading_result = EvalResult(
@@ -513,6 +643,10 @@ class OverlayApp:
         self.hotkey_manager.unregister_all()
         self.clipboard_monitor.stop()
         self.log_watcher.stop()
+        if self._judge_queue is not None:
+            self._judge_queue.stop()
+            if self._judge_queue.isRunning():
+                self._judge_queue.wait(800)
         for worker in list(self._active_workers):
             if worker.isRunning():
                 worker.wait(500)

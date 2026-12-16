@@ -43,7 +43,7 @@ class _GothicCard(QFrame):
         self._accent_color = color
         self.update()
 
-    def paintEvent(self, event) -> None:  # type: ignore[override]
+    def paintEvent(self, event) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
         paint_gothic_corner_accents(painter, QRectF(self.rect()), self._accent_color)
@@ -500,16 +500,16 @@ class ItemPopupWidget(QWidget):
         else:
             self._equip_btn.show()
 
-    def enterEvent(self, event) -> None:  # type: ignore[override]
+    def enterEvent(self, event) -> None:
         self._auto_hide_timer.stop()
         super().enterEvent(event)
 
-    def leaveEvent(self, event) -> None:  # type: ignore[override]
+    def leaveEvent(self, event) -> None:
         if self._cfg.auto_hide_ms > 0:
             self._auto_hide_timer.start(self._cfg.auto_hide_ms)
         super().leaveEvent(event)
 
-    def nativeEvent(self, eventType, message):  # type: ignore[override]
+    def nativeEvent(self, eventType, message):
         if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == WM_MOUSEACTIVATE:

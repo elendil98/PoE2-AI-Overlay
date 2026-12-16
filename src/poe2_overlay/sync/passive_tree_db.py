@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from pathlib import Path
@@ -12,6 +11,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from poe2_overlay.config import DATA_DIR
+from poe2_overlay.core.io_utils import atomic_write_text, backup_corrupt_file
 from poe2_overlay.core.models import BuildTraits
 
 DEFAULT_TREE_DB_PATH = DATA_DIR / "poe2_notables.json"
@@ -191,8 +191,7 @@ def sync_passive_tree_db(
     resp.raise_for_status()
 
     db = parse_pob2_tree_lua(resp.text, tree_version=ver)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    db_path.write_text(db.model_dump_json(indent=2), encoding="utf-8")
+    atomic_write_text(db_path, db.model_dump_json(indent=2))
     return db
 
 
@@ -201,7 +200,8 @@ def load_passive_tree_db(db_path: Path = DEFAULT_TREE_DB_PATH) -> Optional[Passi
         return None
     try:
         return PassiveTreeDatabase.model_validate_json(db_path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        backup_corrupt_file(db_path, str(exc))
         return None
 
 

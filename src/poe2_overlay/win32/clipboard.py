@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import time
-from typing import Iterable
+from collections.abc import Iterable
 
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QApplication, QWidget
@@ -80,7 +80,7 @@ class ClipboardMonitor(QWidget):
                 _RemoveClipboardFormatListener(hwnd)
             self._registered = False
 
-    def nativeEvent(self, eventType, message):  # type: ignore[override]
+    def nativeEvent(self, eventType, message):
         if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == WM_CLIPBOARDUPDATE:
@@ -118,6 +118,6 @@ class ClipboardMonitor(QWidget):
         self._last_emit_time = now
         self.item_copied.emit(normalized)
 
-    def closeEvent(self, event) -> None:  # type: ignore[override]
+    def closeEvent(self, event) -> None:
         self.stop()
         super().closeEvent(event)

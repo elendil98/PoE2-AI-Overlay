@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Optional
 
 from poe2_overlay.core.item_parser import parse_poe2_item
+from poe2_overlay.core.item_taxonomy import (
+    CASTER_DISPLAY as _CASTER_CLASSES,
+    RANGED_DISPLAY as _RANGED_CLASSES,
+    TWO_HAND_DISPLAY as _MELEE_2H_CLASSES,
+)
 from poe2_overlay.core.models import (
     BuildProfile,
     CharacterSummary,
@@ -16,11 +20,6 @@ from poe2_overlay.core.models import (
 from poe2_overlay.sync.pob_importer import BuildImportResult
 
 logger = logging.getLogger(__name__)
-
-_CASTER_CLASSES = ["Wands", "Sceptres", "Staves", "Foci", "Focus"]
-_RANGED_CLASSES = ["Bows", "Crossbows", "Quivers", "Traps"]
-_MELEE_2H_CLASSES = ["Two Hand Maces", "Two Hand Swords", "Two Hand Axes", "Quarterstaves"]
-_MELEE_1H_CLASSES = ["One Hand Maces", "One Hand Swords", "One Hand Axes", "Spears", "Flails", "Claws", "Daggers", "Talismans"]
 
 
 def build_heuristic_profile(
@@ -124,7 +123,6 @@ def synthesize_profile_with_gemini(
         return base_profile
 
     try:
-        from google import genai
         from google.genai import types
     except Exception as exc:
         logger.warning("google-genai not available: %s", exc)
@@ -163,13 +161,18 @@ def synthesize_profile_with_gemini(
     )
 
     try:
-        client = genai.Client(api_key=api_key)
+        from google.genai import types
+        from poe2_overlay.ai.gemini_provider import create_gemini_client
+
+        client = create_gemini_client(api_key=api_key, timeout_seconds=15.0)
         response = client.models.generate_content(
             model=model_name,
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=types.ThinkingLevel.MINIMAL
+                ),
                 temperature=0.2,
                 max_output_tokens=450,
             ),

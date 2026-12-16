@@ -40,7 +40,7 @@ from poe2_overlay.win32.window_utils import (
 
 
 class _HudCard(QFrame):
-    def paintEvent(self, event) -> None:  # type: ignore[override]
+    def paintEvent(self, event) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
         paint_gothic_corner_accents(painter, QRectF(self.rect()), BORDER_GOLD)
@@ -370,7 +370,7 @@ class SideHudPanel(QWidget):
         y = geo.top() + 80
         self.move(x, y)
 
-    def nativeEvent(self, eventType, message):  # type: ignore[override]
+    def nativeEvent(self, eventType, message):
         if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == WM_MOUSEACTIVATE:

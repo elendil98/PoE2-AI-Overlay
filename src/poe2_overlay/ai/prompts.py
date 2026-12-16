@@ -18,12 +18,16 @@ SYSTEM_PROMPT = (
     "Given minified JSON {b:build, eq:current_slot_item_or_null, it:candidate_item}, "
     "return ONLY valid JSON: "
     '{"v":"EQUIP"|"CRAFT"|"SIDEGRADE"|"TRADE"|"SELL","s":"1-2 short sentences in English explaining why based on progression stage (campaign vs endgame), '
-    'build archetype, resistance gaps, and attribute margins","trade":"short meta build tag if valuable to sell, else null"}. '
-    "Use EQUIP if it is an upgrade for this stage/build (warn if it breaks Str/Dex/Int margin or res cap). "
+    'build archetype, and resistance gaps","trade":"short meta build tag if valuable to sell, else null"}. '
+    "Use EQUIP if it is a clear upgrade for this stage/build. "
     "Use CRAFT if it is a Magic (Blue) item with strong mods worth upgrading with Augmentation/Regal Orbs. "
     "Use SIDEGRADE if close in power or swaps resistances/stats situationally. "
     "Use TRADE if weak for this build but valuable to sell to OTHER PLAYERS (meta builds or sought-after Uniques), and set 'trade' to the target build. "
-    "Use SELL ONLY for vendor trash (worthless to other players) and set 'trade' to null."
+    "Use SELL ONLY for vendor trash (worthless to other players) and set 'trade' to null. "
+    "CRITICAL: NEVER return EQUIP if the item loses >= 35% total elemental resistances while the character is below the 75% cap — use SIDEGRADE or SELL instead. "
+    "CRITICAL: In late campaign / endgame (char level >= 35), Boots with 0% Movement Speed (or < 15% MS when equipped boots already have >= 20% MS) must NEVER be rated EQUIP or SIDEGRADE — always return SELL (unless valuable to trade). "
+    "CRITICAL: Do NOT base verdicts on level or Str/Dex/Int requirements (attributes are freely respeccable in PoE 2). "
+    "CRITICAL: If it.incompat is true, the item CANNOT be equipped by this build — NEVER return EQUIP, CRAFT, or SIDEGRADE; ONLY return TRADE (if valuable to other players) or SELL."
 )
 
 CRAFT_SYSTEM_PROMPT = (
@@ -38,6 +42,23 @@ CRAFT_SYSTEM_PROMPT = (
     '{"action":"SAFE CRAFT"|"SOCKET / RUNE"|"RISKY CHAOS"|"DO NOT INVEST",'
     '"s":"2 concise actionable sentences in English tailored to build, stage, open affixes, and res/attr gaps",'
     '"next_step":"short 3-7 word concrete action e.g. 1x Exalted Orb + Desert Rune, or Save currency for higher iLvl"}.'
+)
+
+JUDGE_SYSTEM_PROMPT = (
+    "You are a Path of Exile 2 expert and critical QA auditor reviewing an automated item evaluation tool. "
+    "You will receive JSON with: the full candidate item text, the currently equipped item on that slot (if any), "
+    "the active character profile snapshot (class, ascendancy, level, skills, current resistances vs 75% cap, stat weights, weapon constraints), "
+    "and the verdict produced by the tool (verdict, comparison_badge, reason, source). "
+    "Your job is to verify whether the tool's verdict is genuinely right or wrong for this player in Path of Exile 2. "
+    "Key PoE 2 rules to enforce: "
+    "(1) Ignore level and Str/Dex/Int requirements (attributes are freely respeccable in PoE 2; judge pure item quality & build synergy). "
+    "(2) Never endorse EQUIP if the candidate drops >= 35% total elemental resistances while the character is below the 75% cap, or drops >= 10% Movement Speed on Boots, or uses an incompatible weapon/off-hand class. "
+    "(3) Magic (Blue) items should only be CRAFT / REGAL if they have genuinely build-useful mods (e.g. >= 20% MS on Boots, high Life/Res on matching defense base, strong weapon phys/ele/AS) — never for dead mods like Thorns or wrong defense bases (e.g. pure ES on Armour/Life). "
+    "(4) SALVAGE (has sockets or quality), DISENCHANT (Rare/Unique vendor), and SELL (Gold) are all disposal verdicts — treat them as equivalent unless the item should actually be EQUIP, SIDEGRADE, CRAFT, or KEEP FOR TRADE. "
+    "(5) Normal (white) chase bases used with Orb of Chance in PoE 2 (such as Heavy Belt for Headhunter, Stellar Amulet for Astramentis, Sapphire Ring for Dream Fragments, etc.) ARE valid KEEP FOR TRADE / chancing items regardless of item level — do NOT flag them as vendor trash. "
+    "(6) Be pragmatic: only set agrees_with_tool=false if there is a meaningful evaluation mistake (minor or major), not for trivial wording differences. "
+    "Return ONLY valid JSON matching the schema: "
+    '{"agrees_with_tool":true|false,"expected_verdict":"EQUIP|SIDEGRADE|CRAFT / REGAL|KEEP FOR TRADE|SALVAGE|DISENCHANT|SELL (GOLD)","severity":"none|minor|major","disagreement_reason":"concise 1-2 sentence critique in English (empty if agrees)","suspected_root_cause":"short snake_case category tag e.g. uncapped_res_loss, bad_magic_craft, wrong_defense_base, weapon_dps_mismatch, missed_trade_value, boots_ms_loss, or none"}.'
 )
 
 
@@ -101,7 +122,6 @@ def build_compact_eval_payload(
         "stg": get_progression_stage(profile.character.level),
         "skills": profile.character.skills[:5],
         "res_gap": res_gap,
-        "attr_margin": profile.attr_margins,
     }
     if blueprint is not None:
         build_ctx["mode"] = blueprint.mode
@@ -116,10 +136,14 @@ def build_compact_eval_payload(
             if targets:
                 build_ctx["slot_goal"] = targets[:3]
 
+    it_data = _compact_item(item, max_mods=8)
+    if target_slot is None:
+        it_data["incompat"] = True
+
     payload = {
         "b": build_ctx,
         "eq": _compact_item(equipped_slot.item, max_mods=6) if equipped_slot else None,
-        "it": _compact_item(item, max_mods=8),
+        "it": it_data,
     }
     return json.dumps(payload, separators=(",", ":"))
 
@@ -162,5 +186,60 @@ def build_compact_craft_payload(
         "b": build_ctx,
         "it": it_data,
         "craft": craft_state,
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def build_profile_snapshot(profile: BuildProfile) -> dict[str, object]:
+    """Build a structured snapshot of the active BuildProfile for AI Judge & anomaly logs."""
+    ch = profile.character
+    return {
+        "name": ch.name,
+        "char_class": ch.char_class,
+        "ascendancy": ch.ascendancy,
+        "level": ch.level,
+        "stage": get_progression_stage(ch.level),
+        "archetype": ch.archetype,
+        "skills": list(ch.skills),
+        "res_totals": dict(profile.res_totals),
+        "res_caps": dict(profile.res_caps),
+        "res_gaps": dict(profile.res_gaps),
+        "stat_weights": dict(profile.stat_weights),
+        "allowed_weapon_classes": list(profile.weapon_constraints.allowed_classes),
+    }
+
+
+def build_judge_payload(
+    item: ParsedItem,
+    equipped_slot: Optional[EquippedSlotItem],
+    profile: BuildProfile,
+    tool_verdict: str,
+    tool_badge: Optional[str],
+    tool_reason: str,
+    eval_source: str,
+    target_slot: Optional[str],
+) -> str:
+    """Serialize full evaluation context for the background LLM-as-a-Judge critic."""
+    eq_text = ""
+    if equipped_slot is not None:
+        eq_text = (equipped_slot.item.raw_text or "").strip()
+        if not eq_text:
+            mods_txt = "\n".join(m.text for m in equipped_slot.item.mods)
+            eq_text = (
+                f"{equipped_slot.item.display_title} ({equipped_slot.item.item_class}, "
+                f"{equipped_slot.item.rarity.value}, iLvl {equipped_slot.item.item_level})\n{mods_txt}"
+            ).strip()
+
+    payload = {
+        "profile": build_profile_snapshot(profile),
+        "target_slot": target_slot,
+        "equipped_item_text": eq_text or None,
+        "candidate_item_text": (item.raw_text or "").strip() or item.display_title,
+        "tool_evaluation": {
+            "verdict": tool_verdict,
+            "comparison_badge": tool_badge,
+            "reason": tool_reason,
+            "source": eval_source,
+        },
     }
     return json.dumps(payload, separators=(",", ":"))

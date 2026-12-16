@@ -22,6 +22,14 @@ class AICraftPayloadResponse(BaseModel):
     next_step: Optional[str] = None
 
 
+class AIJudgeResponse(BaseModel):
+    agrees_with_tool: bool
+    expected_verdict: str
+    severity: Literal["none", "minor", "major"]
+    disagreement_reason: str
+    suspected_root_cause: str
+
+
 def ai_craft_to_eval_result(
     parsed: AICraftPayloadResponse,
     provider_name: str,

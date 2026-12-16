@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-import sys
 from typing import Optional
 
 from PySide6.QtCore import Signal
@@ -202,7 +201,7 @@ class GlobalHotkeyManager(QWidget):
             _UnregisterHotKey(hwnd, hk_id)
         self._id_to_action.clear()
 
-    def nativeEvent(self, eventType, message):  # type: ignore[override]
+    def nativeEvent(self, eventType, message):
         if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == WM_HOTKEY:
@@ -212,6 +211,6 @@ class GlobalHotkeyManager(QWidget):
                     return True, 0
         return super().nativeEvent(eventType, message)
 
-    def closeEvent(self, event) -> None:  # type: ignore[override]
+    def closeEvent(self, event) -> None:
         self.unregister_all()
         super().closeEvent(event)

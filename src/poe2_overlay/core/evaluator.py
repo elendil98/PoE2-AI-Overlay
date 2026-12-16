@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from poe2_overlay.ai.base import (
     AIProvider,
@@ -22,16 +22,46 @@ from poe2_overlay.ai.prompts import (
 )
 from poe2_overlay.config import AppConfig, get_gemini_api_key
 from poe2_overlay.core.cache import EvalCache
+from poe2_overlay.core.item_taxonomy import (
+    can_apply_quality,
+    is_weapon_class,
+    map_item_class_to_slot,
+    max_rune_sockets,
+    recommend_best_rune,
+)
+from poe2_overlay.core import local_rules as _local_rules
 from poe2_overlay.core.local_rules import (
     evaluate_locally,
     get_progression_stage,
     pick_disposal_verdict,
 )
 from poe2_overlay.core.models import EvalResult, ItemRarity, ParsedItem, Verdict
-from poe2_overlay.core.stat_extractor import is_two_handed_weapon, is_weapon_class, map_item_class_to_slot
+from poe2_overlay.core.stat_extractor import extract_item_stats
 from poe2_overlay.sync.gear_manager import GearManager
 
 logger = logging.getLogger("poe2_overlay.evaluator")
+
+
+def _reconcile_ai_badge(verdict: Verdict, old_badge: Optional[str]) -> Optional[str]:
+    """Strip provisional '?' markers and align comparison badge prefix with the final AI verdict."""
+    if not old_badge:
+        return old_badge
+    # Extract parenthetical detail if present (e.g. '(-14% vs Behemoth Crown)')
+    paren_idx = old_badge.find("(")
+    suffix = f" {old_badge[paren_idx:]}" if paren_idx != -1 else ""
+    prefix_map = {
+        Verdict.EQUIP: "AI UPGRADE",
+        Verdict.SIDEGRADE: "SIDEGRADE",
+        Verdict.TRADE: "TRADE",
+        Verdict.CRAFT: "CRAFT",
+        Verdict.SALVAGE: "DOWNGRADE",
+        Verdict.DISENCHANT: "DOWNGRADE",
+        Verdict.SELL: "DOWNGRADE",
+    }
+    if any(old_badge.startswith(p) for p in ("UPGRADE?", "DOWNGRADE?", "SIDEGRADE", "UPGRADE ", "DOWNGRADE ")):
+        new_prefix = prefix_map.get(verdict, old_badge.split(" ", 1)[0].rstrip("?"))
+        return f"{new_prefix}{suffix}".strip()
+    return old_badge.replace("?", "")
 
 
 @dataclass
@@ -54,7 +84,16 @@ class ItemEvaluator:
         self.config = config
         self.gear_manager = gear_manager
         self.cache = cache or EvalCache()
+        purged = self.cache.purge_stale_versions(_local_rules.RULES_VERSION)
+        if purged > 0:
+            logger.info(
+                "Purged %d stale cache entries from previous rules versions (active: %s)",
+                purged,
+                _local_rules.RULES_VERSION,
+            )
         self._provider_override = provider_override
+        self._cached_provider: Optional[AIProvider] = None
+        self._cached_provider_key: Optional[tuple[str, str, str, float]] = None
 
         self.session_tokens_used: int = 0
         self.session_ai_calls: int = 0
@@ -62,11 +101,16 @@ class ItemEvaluator:
 
     def update_config(self, new_config: AppConfig) -> None:
         self.config = new_config
+        self._cached_provider = None
+        self._cached_provider_key = None
 
     def _get_profile_hash(self) -> str:
-        if self.gear_manager.profile and self.gear_manager.profile.profile_hash:
-            return self.gear_manager.profile.profile_hash
-        return "no_profile"
+        base = (
+            self.gear_manager.profile.profile_hash
+            if (self.gear_manager.profile and self.gear_manager.profile.profile_hash)
+            else "no_profile"
+        )
+        return f"{_local_rules.RULES_VERSION}:{base}"
 
     def _build_provider(self) -> Optional[AIProvider]:
         if self._provider_override is not None:
@@ -77,41 +121,70 @@ class ItemEvaluator:
             key = get_gemini_api_key()
             if not key:
                 return None
-            return GeminiProvider(
+            cache_key = ("gemini", ai_cfg.model, key, ai_cfg.timeout_seconds)
+            if self._cached_provider is not None and self._cached_provider_key == cache_key:
+                return self._cached_provider
+            self._cached_provider = GeminiProvider(
                 api_key=key,
                 model=ai_cfg.model,
                 timeout_seconds=ai_cfg.timeout_seconds,
             )
+            self._cached_provider_key = cache_key
+            return self._cached_provider
         if ai_cfg.provider == "openai":
             key = os.environ.get("OPENAI_API_KEY", "").strip()
             if not key:
                 return None
-            return OpenAICompatProvider(
+            cache_key = ("openai", ai_cfg.model, key, ai_cfg.timeout_seconds)
+            if self._cached_provider is not None and self._cached_provider_key == cache_key:
+                return self._cached_provider
+            self._cached_provider = OpenAICompatProvider(
                 base_url="https://api.openai.com/v1",
                 model=ai_cfg.model,
                 api_key=key,
                 provider_name="openai",
                 timeout_seconds=ai_cfg.timeout_seconds,
             )
+            self._cached_provider_key = cache_key
+            return self._cached_provider
         if ai_cfg.provider == "ollama":
-            return OpenAICompatProvider(
+            cache_key = ("ollama", ai_cfg.model, ai_cfg.ollama_base_url, ai_cfg.timeout_seconds)
+            if self._cached_provider is not None and self._cached_provider_key == cache_key:
+                return self._cached_provider
+            self._cached_provider = OpenAICompatProvider(
                 base_url=ai_cfg.ollama_base_url,
                 model=ai_cfg.model,
                 api_key="",
                 provider_name="ollama",
                 timeout_seconds=ai_cfg.timeout_seconds,
             )
+            self._cached_provider_key = cache_key
+            return self._cached_provider
         return None
 
     def evaluate_fast(self, item: ParsedItem) -> FastEvalOutcome:
         """Run Tier 0 (Cache) and Tier 1 (Local Rules) synchronously (<1ms, 0 tokens)."""
         profile_hash = self._get_profile_hash()
 
-        # Tier 0: SQLite Cache
+        # Tier 0: SQLite Cache (bypass if an equipped PoB2 item is being enriched with live DPS/defenses)
         cached = self.cache.get(item.item_hash, profile_hash)
         if cached is not None:
-            self.session_zero_token_hits += 1
-            return FastEvalOutcome(result=cached, needs_ai=False)
+            needs_enrichment = False
+            if cached.verdict == Verdict.EQUIPPED:
+                for eq in self.gear_manager.gear.slots.values():
+                    if (
+                        eq.item.name == item.name
+                        and eq.item.base_type == item.base_type
+                        and (
+                            (eq.item.weapon is None and item.weapon is not None)
+                            or (eq.item.defenses is None and item.defenses is not None)
+                        )
+                    ):
+                        needs_enrichment = True
+                        break
+            if not needs_enrichment:
+                self.session_zero_token_hits += 1
+                return FastEvalOutcome(result=cached, needs_ai=False)
 
         # Tier 1: Deterministic Local Rules
         decision = evaluate_locally(
@@ -119,6 +192,31 @@ class ItemEvaluator:
             profile=self.gear_manager.profile,
             gear=self.gear_manager.gear,
         )
+
+        # Auto-enrich PoB2-imported equipped gear with live in-game DPS / defenses when hovered with F5!
+        if decision.result.verdict == Verdict.EQUIPPED and decision.target_slot:
+            eq_slot = self.gear_manager.gear.slots.get(decision.target_slot)
+            if eq_slot is not None and (
+                (eq_slot.item.weapon is None and item.weapon is not None)
+                or (eq_slot.item.defenses is None and item.defenses is not None)
+            ):
+                self.gear_manager.equip_item(item, slot_override=decision.target_slot)
+                profile_hash = self._get_profile_hash()
+                dps_str = (
+                    f" ({item.weapon.total_dps:.1f} DPS)"
+                    if item.weapon and item.weapon.total_dps > 0
+                    else ""
+                )
+                logger.info(
+                    "Auto-enriched PoB2 %s '%s' with live in-game stats%s",
+                    decision.target_slot,
+                    item.display_title,
+                    dps_str,
+                )
+                decision.result.summary = (
+                    f"Synced live in-game stats for your equipped {decision.target_slot}{dps_str}! "
+                    "Future weapon comparisons will now use exact DPS."
+                )
 
         if not decision.needs_ai:
             self.session_zero_token_hits += 1
@@ -185,6 +283,57 @@ class ItemEvaluator:
                 comparison_badge=fallback_result.comparison_badge,
                 stat_deltas=fallback_result.stat_deltas,
             )
+            # Hard guard: when target_slot is None (incompatible weapon/off-hand class), AI may ONLY
+            # decide TRADE (for other players) vs vendor/salvage — NEVER EQUIP / CRAFT / SIDEGRADE!
+            if target_slot is None and result.verdict in (
+                Verdict.EQUIP,
+                Verdict.CRAFT,
+                Verdict.SIDEGRADE,
+            ):
+                result.verdict = Verdict.TRADE if result.trade_hint else Verdict.SELL
+                if result.verdict == Verdict.SELL:
+                    result.summary = (
+                        f"Incompatible class ({item.item_class}) for your build."
+                    )
+
+            # Post-AI resistance & Boots Movement Speed safety nets:
+            cand_stats = extract_item_stats(item) if target_slot else None
+            if result.verdict == Verdict.EQUIP and equipped is not None and cand_stats is not None:
+                uncapped_ele_loss = 0
+                for elem, cv, ev in (
+                    ("fire", cand_stats.fire_res, equipped.stats.fire_res),
+                    ("cold", cand_stats.cold_res, equipped.stats.cold_res),
+                    ("lightning", cand_stats.lightning_res, equipped.stats.lightning_res),
+                ):
+                    cap = profile.res_caps.get(elem, 75)
+                    cur = profile.res_totals.get(elem, 0)
+                    if cv < ev and (cur < cap or (cur - ev + cv) < cap):
+                        uncapped_ele_loss += ev - cv
+                if uncapped_ele_loss >= 35:
+                    result.verdict = Verdict.SIDEGRADE
+                    result.summary = (
+                        f"Caution: loses -{uncapped_ele_loss}% total elemental resistances while uncapped. "
+                        f"{result.summary}"
+                    ).strip()
+
+            # In late campaign / endgame (lvl >= 35), Boots with 0% MS (or < 15% MS vs >= 20% equipped)
+            # must NEVER be rated EQUIP or SIDEGRADE — route to disposal (DISENCHANT/SALVAGE/SELL).
+            if (
+                target_slot == "Boots"
+                and profile.character.level >= 35
+                and item.rarity != ItemRarity.UNIQUE
+                and result.verdict in (Verdict.EQUIP, Verdict.SIDEGRADE)
+                and cand_stats is not None
+            ):
+                eq_ms = equipped.stats.movement_speed if equipped is not None else 0
+                if cand_stats.movement_speed == 0 or (eq_ms >= 20 and cand_stats.movement_speed < 15):
+                    result.verdict = Verdict.SELL
+                    result.trade_hint = None
+                    result.summary = (
+                        f"Boots with {cand_stats.movement_speed}% Movement Speed are not viable at level "
+                        f"{profile.character.level} (equipped: {eq_ms}% MS)."
+                    )
+
             # Guard against LLM ambiguity: if AI provided a market build tag, it means TRADE (player market), not vendor
             if result.verdict == Verdict.SELL and result.trade_hint:
                 result.verdict = Verdict.TRADE
@@ -195,6 +344,8 @@ class ItemEvaluator:
                 result.verdict = disp_verdict
                 if disp_verdict in (Verdict.SALVAGE, Verdict.DISENCHANT):
                     result.summary = f"{result.summary} {disp_note}".strip()
+
+            result.comparison_badge = _reconcile_ai_badge(result.verdict, result.comparison_badge)
             self.session_ai_calls += 1
             self.session_tokens_used += tokens
             self.cache.put(
@@ -207,57 +358,55 @@ class ItemEvaluator:
             return result
         except Exception as exc:
             logger.warning("Tier 2 AI evaluation failed: %s", exc)
+            fb_verdict = fallback_result.verdict
+            fb_summary = f"AI unavailable ({type(exc).__name__}). Local estimate: {fallback_result.summary}"
+            # On AI outage (e.g. 503), do not keep a 0-Life Rare as SIDEGRADE if it loses >= 45 Life for marginal res
+            if (
+                fb_verdict == Verdict.SIDEGRADE
+                and item.rarity == ItemRarity.RARE
+                and equipped is not None
+                and not fallback_result.trade_hint
+            ):
+                cs = extract_item_stats(item)
+                life_delta = cs.max_life - equipped.stats.max_life
+                res_delta = (
+                    (cs.fire_res - equipped.stats.fire_res)
+                    + (cs.cold_res - equipped.stats.cold_res)
+                    + (cs.lightning_res - equipped.stats.lightning_res)
+                    + (cs.chaos_res - equipped.stats.chaos_res)
+                )
+                if cs.max_life == 0 and life_delta <= -45 and res_delta < 35:
+                    stage = get_progression_stage(profile.character.level)
+                    fb_verdict, disp_note = pick_disposal_verdict(item, stage)
+                    fb_summary = (
+                        f"AI unavailable ({type(exc).__name__}). Loses {abs(life_delta)} Life (0 Life) "
+                        f"for marginal resistances. {disp_note}"
+                    )
             return EvalResult(
-                verdict=fallback_result.verdict,
-                summary=f"AI unavailable ({type(exc).__name__}). Local estimate: {fallback_result.summary}",
+                verdict=fb_verdict,
+                comparison_badge=fallback_result.comparison_badge,
+                stat_deltas=fallback_result.stat_deltas,
+                summary=fb_summary,
                 trade_hint=fallback_result.trade_hint,
                 source="local",
                 score=fallback_result.score,
                 tokens_used=0,
             )
 
-    def _build_craft_state(self, item: ParsedItem, slot_name: Optional[str]) -> dict[str, object]:
+    def _build_craft_state(self, item: ParsedItem, slot_name: Optional[str]) -> dict[str, Any]:
         """Compute deterministic PoE 2 crafting state (open affixes, sockets, quality, best rune)."""
-        cls_low = item.item_class.lower()
-        if is_two_handed_weapon(cls_low) or "body" in cls_low:
-            max_sockets = 2
-        elif (
-            is_weapon_class(cls_low)
-            or any(k in cls_low for k in ("helmet", "glove", "boot", "shield", "targe", "buckler", "foci", "focus"))
-        ):
-            max_sockets = 1
-        else:
-            max_sockets = 0
-
-        can_quality = is_weapon_class(cls_low) or any(
-            k in cls_low
-            for k in ("body", "helmet", "glove", "boot", "shield", "targe", "buckler", "foci", "focus", "flask")
-        )
+        max_sockets = max_rune_sockets(item.item_class)
+        can_quality = can_apply_quality(item.item_class)
         explicit_count = len(item.explicit_mods)
         max_mods = 2 if item.rarity == ItemRarity.MAGIC else (6 if item.rarity == ItemRarity.RARE else 0)
         open_affixes = max(0, max_mods - explicit_count)
         known_p = sum(1 for m in item.mods if m.affix_kind == "P")
         known_s = sum(1 for m in item.mods if m.affix_kind == "S")
 
-        # Suggest best Rune based on live res gaps or weapon type
-        best_rune = ""
         profile = self.gear_manager.profile
-        if max_sockets > 0:
-            if is_weapon_class(cls_low):
-                best_rune = "Iron Rune (+20% Phys) or Storm Rune (Lightning)"
-            elif profile is not None:
-                worst = min(("fire", "cold", "lightning"), key=lambda e: profile.res_gaps.get(e, 0))
-                if profile.res_gaps.get(worst, 0) < 0:
-                    rune_map = {
-                        "fire": "Desert Rune (+12% Fire Res)",
-                        "cold": "Glacial Rune (+12% Cold Res)",
-                        "lightning": "Storm Rune (+12% Lightning Res)",
-                    }
-                    best_rune = rune_map[worst]
-                else:
-                    best_rune = "Iron Rune (+20% Armour/Evasion)"
+        best_rune = recommend_best_rune(item.item_class, profile.res_gaps if profile else None)
 
-        state: dict[str, object] = {
+        state: dict[str, Any] = {
             "slot": slot_name or map_item_class_to_slot(item.item_class) or item.item_class,
             "mods": explicit_count,
             "max_mods": max_mods,

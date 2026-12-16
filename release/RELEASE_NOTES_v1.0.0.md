@@ -38,5 +38,5 @@ Lightweight, controller-friendly (**Steam Input safe**), hybrid AI desktop overl
 
 ## Checksum (SHA-256)
 ```text
-e9c6ded0800c084cc3a17f9a7bc1a71dcf21a74868782eddaee22a4630df4fdd  PoE2-AI-Overlay-v1.0.0-win64.zip
+fbdf34c0ab8e46c3d5436fddb2cb708dcb2ec6a89ea8f38f9d9b8e93e47a275f  PoE2-AI-Overlay-v1.0.0-win64.zip
 ```

@@ -6,7 +6,8 @@ import ctypes
 from ctypes import wintypes
 import os
 import sys
-from typing import Iterable, Optional
+from typing import Optional
+from collections.abc import Iterable
 
 # Window Messages
 WM_MOUSEACTIVATE = 0x0021

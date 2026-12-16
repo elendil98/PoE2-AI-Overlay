@@ -68,10 +68,15 @@ def setup_logging(bridge: QtLogBridge | None = None) -> logging.Logger:
         sys.__excepthook__(exc_type, exc_value, exc_tb)
 
     def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        exc_info = (
+            (args.exc_type, args.exc_value, args.exc_traceback)
+            if args.exc_value is not None
+            else False
+        )
         logger.critical(
             "Uncaught thread exception in %s",
             args.thread.name if args.thread else "unknown",
-            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            exc_info=exc_info,
         )
 
     sys.excepthook = _sys_excepthook

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Optional
 from urllib.parse import quote_plus, urlparse
 
-from google import genai
 from google.genai import types
 import httpx
 
+from poe2_overlay.ai.gemini_provider import create_gemini_client
 from poe2_overlay.core.models import (
     BuildBlueprint,
     BuildTraits,
@@ -25,6 +26,8 @@ from poe2_overlay.sync.passive_tree_db import (
     load_passive_tree_db,
     sync_passive_tree_db,
 )
+
+logger = logging.getLogger("poe2_overlay")
 
 WEAPON_STYLE_OPTIONS: list[str] = [
     "Two-Handed",
@@ -169,14 +172,16 @@ def search_similar_builds(
         '{"builds":[{"title":"Build guide title","url":"exact URL","source":"domain","summary":"1 short sentence in English"}]}.'
     )
 
-    client = genai.Client(api_key=api_key)
+    client = create_gemini_client(api_key=api_key, timeout_seconds=18.0)
     try:
         response = client.models.generate_content(
             model=model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 tools=[types.Tool(google_search=types.GoogleSearch())],
-                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=types.ThinkingLevel.MINIMAL
+                ),
                 temperature=0.2,
                 max_output_tokens=600,
             ),
@@ -207,8 +212,8 @@ def search_similar_builds(
                     summary=str(entry.get("summary", "")).strip(),
                 )
             )
-    except Exception:
-        pass
+    except (json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
+        logger.debug("Grounded build search JSON parse fallback: %s", exc)
 
     # 2. Supplement with verified Google Search grounding chunks if fewer than 3 found
     if len(results) < 3:
@@ -340,7 +345,7 @@ def synthesize_blueprint(
         '"recommended_weights":{"weapon_pdps":0.0-1.0,"weapon_lightning_dps":0.0-1.0,"attack_speed":0.0-1.0,"electrocute_buildup":0.0-1.0,"melee_skill_levels":0.0-1.0,"max_life":0.0-1.0,"evasion":0.0-1.0,"armour":0.0-1.0,"energy_shield":0.0-1.0,"fire_res":0.0-1.0,"cold_res":0.0-1.0,"lightning_res":0.0-1.0,"chaos_res":0.0-1.0,"movement_speed":0.0-1.0}}'
     )
 
-    client = genai.Client(api_key=api_key)
+    client = create_gemini_client(api_key=api_key, timeout_seconds=18.0)
     models_to_try = [model]
     if model == "gemini-3.5-flash-lite":
         models_to_try.append("gemini-3.5-flash")
@@ -354,7 +359,9 @@ def synthesize_blueprint(
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+                    thinking_config=types.ThinkingConfig(
+                        thinking_level=types.ThinkingLevel.MINIMAL
+                    ),
                     temperature=0.2,
                     max_output_tokens=1000,
                 ),

@@ -3,18 +3,41 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv, set_key
 from pydantic import BaseModel, Field
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ASSETS_DIR = PROJECT_ROOT / "assets"
+from poe2_overlay.core.io_utils import atomic_write_text, backup_corrupt_file
+
+logger = logging.getLogger("poe2_overlay.config")
+
+if getattr(sys, "frozen", False):
+    # Standalone PyInstaller .exe: keep writable data/ and .env next to the .exe,
+    # and fall back to PyInstaller's _MEIPASS bundle for static read-only assets.
+    PROJECT_ROOT = Path(sys.executable).resolve().parent
+    BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parents[2]
+    BUNDLE_ROOT = PROJECT_ROOT
+
+ASSETS_DIR = (
+    PROJECT_ROOT / "assets"
+    if (PROJECT_ROOT / "assets").exists()
+    else BUNDLE_ROOT / "assets"
+)
 APP_ICON_PATH = ASSETS_DIR / "app_icon.png"
 CLASS_SKILLS_PATH = ASSETS_DIR / "poe2_class_skills.json"
 DATA_DIR = PROJECT_ROOT / "data"
+LOGS_DIR = PROJECT_ROOT / "logs"
+ANOMALIES_LOG_PATH = LOGS_DIR / "eval_anomalies.jsonl"
+SCAN_HISTORY_PATH = LOGS_DIR / "scan_history.jsonl"
+GEMINI_MODELS_CACHE_PATH = DATA_DIR / "gemini_models_cache.json"
+BUNDLED_DATA_DIR = BUNDLE_ROOT / "data"
 DEFAULT_CONFIG_PATH = DATA_DIR / "config.json"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
@@ -32,8 +55,8 @@ def load_class_skills() -> dict[str, list[str]]:
                     for k, v in raw.items()
                     if isinstance(v, list)
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load class skills catalog %s: %s", CLASS_SKILLS_PATH, exc)
     return {}
 
 
@@ -81,6 +104,9 @@ class HotkeyConfig(BaseModel):
 class AppConfig(BaseModel):
     active_profile: str = "default"
     dev_mode: bool = False  # If True, triggers even when PoE 2 is not the foreground window
+    ai_judge_enabled: bool = False  # Legacy flag (True when ai_judge_mode == "live")
+    ai_judge_mode: Literal["off", "recorder", "live"] = "off"
+    ai_judge_model: str = "gemini-2.5-pro"
     poe2_log_path: str = ""  # Optional manual path to PoE 2 Client.txt (auto-detected if blank)
     poe2_process_names: list[str] = Field(
         default_factory=lambda: [
@@ -95,7 +121,7 @@ class AppConfig(BaseModel):
     hotkeys: HotkeyConfig = Field(default_factory=HotkeyConfig)
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> "AppConfig":
+    def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
         if path.exists():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
@@ -105,12 +131,11 @@ class AppConfig(BaseModel):
                     cfg.ai.model = "gemini-3.5-flash-lite"
                     cfg.save(path)
                 return cfg
-            except Exception:
-                pass
+            except Exception as exc:
+                backup_corrupt_file(path, str(exc))
         cfg = cls()
         cfg.save(path)
         return cfg
 
     def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        atomic_write_text(path, self.model_dump_json(indent=2))

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import ctypes
 from ctypes import wintypes
-import math
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -37,12 +35,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from poe2_overlay.ai.gemini_provider import (
+    load_cached_gemini_models,
+    pick_best_replacement,
+    rank_models_for_judge,
+    rank_models_for_primary,
+)
 from poe2_overlay.config import (
+    ANOMALIES_LOG_PATH,
     APP_ICON_PATH,
     AppConfig,
     get_gemini_api_key,
     load_class_skills,
     save_gemini_api_key,
+)
+from poe2_overlay.core.anomalies_log import (
+    count_anomalies,
+    count_unjudged_scans,
+    ensure_anomalies_log,
+    ensure_scan_history_log,
 )
 from poe2_overlay.core.logging_setup import LOG_FILE_PATH
 from poe2_overlay.core.models import (
@@ -53,31 +64,33 @@ from poe2_overlay.core.models import (
     CharacterSummary,
     EquippedGearState,
     GuidanceMode,
-    PassiveTreeSummary,
     ReferenceBuild,
 )
 from poe2_overlay.sync.build_advisor import (
     MAX_REFS_BY_MODE,
     WEAPON_STYLE_OPTIONS,
-    search_similar_builds,
-    synthesize_blueprint,
     url_to_reference_build,
 )
 from poe2_overlay.win32.window_utils import IS_WINDOWS
-from poe2_overlay.sync.passive_tree_db import load_passive_tree_db, sync_passive_tree_db
-from poe2_overlay.sync.pob_importer import BuildImportResult, import_from_pob_input
-from poe2_overlay.sync.poeninja_client import import_from_poeninja, is_poeninja_url
-from poe2_overlay.sync.vendor_search import PRESET_LABELS, generate_vendor_search
+from poe2_overlay.sync.pob_importer import BuildImportResult
+from poe2_overlay.sync.vendor_search import PRESET_LABELS, VendorPreset, generate_vendor_search
 from poe2_overlay.ui.styles import (
     ACCENT_AMBER,
     ACCENT_GREEN,
     ACCENT_RED,
-    BORDER_BRONZE,
     BORDER_GOLD,
     TEXT_BODY,
     TEXT_GOLD,
     build_main_window_stylesheet,
     paint_gothic_corner_accents,
+)
+from poe2_overlay.ui.workers import (
+    BlueprintSynthWorker as _BlueprintSynthWorker,
+    BuildImportWorker as _BuildImportWorker,
+    BuildSearchWorker as _BuildSearchWorker,
+    ModelConnectionTestWorker as _ModelConnectionTestWorker,
+    ModelDiscoveryWorker as _ModelDiscoveryWorker,
+    TreeDbSyncWorker as _TreeDbSyncWorker,
 )
 
 SINGLE_KEY_OPTIONS = [
@@ -102,118 +115,9 @@ SINGLE_KEY_OPTIONS = [
     "Pause",
 ]
 
-GEMINI_MODEL_OPTIONS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.5-pro",
-]
-
-
-class _BuildImportWorker(QThread):
-    finished_ok = Signal(object)  # emits BuildImportResult
-    failed = Signal(str)
-
-    def __init__(self, raw_input: str) -> None:
-        super().__init__()
-        self._raw_input = raw_input
-
-    def run(self) -> None:
-        try:
-            if is_poeninja_url(self._raw_input):
-                result = import_from_poeninja(self._raw_input)
-            else:
-                result = import_from_pob_input(self._raw_input)
-            self.finished_ok.emit(result)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class _BuildSearchWorker(QThread):
-    finished_ok = Signal(list)  # list[ReferenceBuild]
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        char_class: str,
-        ascendancy: str,
-        core_skills: list[str],
-        api_key: str,
-        model: str,
-    ) -> None:
-        super().__init__()
-        self._char_class = char_class
-        self._ascendancy = ascendancy
-        self._core_skills = core_skills
-        self._api_key = api_key
-        self._model = model
-
-    def run(self) -> None:
-        try:
-            builds = search_similar_builds(
-                char_class=self._char_class,
-                ascendancy=self._ascendancy,
-                core_skills=self._core_skills,
-                api_key=self._api_key,
-                model=self._model,
-            )
-            self.finished_ok.emit(builds)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class _BlueprintSynthWorker(QThread):
-    finished_ok = Signal(object)  # BuildBlueprint
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        mode: GuidanceMode,
-        core_skills: list[str],
-        refs: list[ReferenceBuild],
-        character: CharacterSummary | None,
-        api_key: str,
-        model: str,
-        user_traits: BuildTraits | None = None,
-    ) -> None:
-        super().__init__()
-        self._mode = mode
-        self._core_skills = core_skills
-        self._refs = refs
-        self._character = character
-        self._api_key = api_key
-        self._model = model
-        self._user_traits = user_traits
-
-    def run(self) -> None:
-        try:
-            bp = synthesize_blueprint(
-                mode=self._mode,
-                core_skills=self._core_skills,
-                reference_builds=self._refs,
-                character=self._character,
-                api_key=self._api_key,
-                model=self._model,
-                user_traits=self._user_traits,
-            )
-            self.finished_ok.emit(bp)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class _TreeDbSyncWorker(QThread):
-    finished_ok = Signal(str, int)  # (tree_version, notable_count)
-    failed = Signal(str)
-
-    def run(self) -> None:
-        try:
-            db = sync_passive_tree_db()
-            self.finished_ok.emit(db.tree_version, len(db.notables))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
 
 class _GothicShell(QFrame):
-    def paintEvent(self, event) -> None:  # type: ignore[override]
+    def paintEvent(self, event) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
         paint_gothic_corner_accents(painter, QRectF(self.rect()), BORDER_GOLD)
@@ -247,6 +151,13 @@ class AdvisorMainWindow(QWidget):
         self._trait_checkboxes: list[tuple[str, str, QCheckBox]] = []  # (category, label, cb)
         self._ref_builds: list[ReferenceBuild] = []
         self._search_results: list[ReferenceBuild] = []
+        self._verified_gemini_models: list[str] = []
+
+        # Debounced config persistence (prevents disk write storm on window resize / opacity slider)
+        self._save_cfg_timer = QTimer(self)
+        self._save_cfg_timer.setSingleShot(True)
+        self._save_cfg_timer.setInterval(400)
+        self._save_cfg_timer.timeout.connect(self._config.save)
 
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -266,6 +177,8 @@ class AdvisorMainWindow(QWidget):
         self._build_ui()
         self.setStyleSheet(build_main_window_stylesheet())
         self._sync_ui_from_config()
+        if get_gemini_api_key():
+            QTimer.singleShot(400, lambda: self.refresh_gemini_models(silent=True))
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -857,7 +770,7 @@ class AdvisorMainWindow(QWidget):
             "background-color: #181410; border: 1px solid #3D3123; border-radius: 3px; padding: 10px; font-size: 11.5px;"
         )
         self._blueprint_view.setText(
-            f'<span style="color:#988974;">No Build Blueprint synthesized yet.<br/><br/>'
+            '<span style="color:#988974;">No Build Blueprint synthesized yet.<br/><br/>'
             "Once synthesized, your <b>Passive Tree Priorities</b>, <b>Target Affixes per Slot</b>, "
             "and <b>Key Uniques</b> will appear here and automatically guide both <b>F5</b> item checks "
             "and the <b>To Upgrade</b> section in your Side HUD (F9).</span>"
@@ -883,7 +796,7 @@ class AdvisorMainWindow(QWidget):
             self._render_reference_builds()
             self._synth_status.setStyleSheet(f"color: {ACCENT_AMBER};")
             self._synth_status.setText(
-                f"Strict mode uses 1 build — kept the first reference guide."
+                "Strict mode uses 1 build — kept the first reference guide."
             )
 
     def _get_checked_skills(self) -> list[str]:
@@ -1011,8 +924,10 @@ class AdvisorMainWindow(QWidget):
     def _clear_layout(lay: QVBoxLayout) -> None:
         while lay.count():
             child = lay.takeAt(0)
-            if child.widget() is not None:
-                child.widget().deleteLater()
+            if child is not None:
+                widget = child.widget()
+                if widget is not None:
+                    widget.deleteLater()
 
     def _render_reference_builds(self) -> None:
         self._clear_layout(self._refs_layout)
@@ -1167,8 +1082,10 @@ class AdvisorMainWindow(QWidget):
     def _render_traits_box(self, bp: BuildBlueprint | None) -> None:
         while self._traits_grid.count():
             child = self._traits_grid.takeAt(0)
-            if child.widget() is not None:
-                child.widget().deleteLater()
+            if child is not None:
+                widget = child.widget()
+                if widget is not None:
+                    widget.deleteLater()
         self._trait_checkboxes.clear()
 
         if bp is None:
@@ -1308,8 +1225,8 @@ class AdvisorMainWindow(QWidget):
                 else set()
             )
             parts.append(
-                f'<br/><br/><b style="color:#E0AE4F;">Verified PoE 2 Passive Notables</b> '
-                f'<span style="color:#988974; font-size:10.5px;">(100% real PoB2 tree — copy name into PoE 2 search):</span>'
+                '<br/><br/><b style="color:#E0AE4F;">Verified PoE 2 Passive Notables</b> '
+                '<span style="color:#988974; font-size:10.5px;">(100% real PoB2 tree — copy name into PoE 2 search):</span>'
             )
             for node in bp.verified_notables:
                 is_alloc = node.id in allocated_ids
@@ -1329,8 +1246,8 @@ class AdvisorMainWindow(QWidget):
             parts.append(
                 f'<br/><br/><b style="color:{TEXT_GOLD};">Passive Tree Search Keywords:</b>'
             )
-            for node in bp.key_passive_nodes:
-                parts.append(f'<br/>◆ {node}')
+            for kw in bp.key_passive_nodes:
+                parts.append(f'<br/>◆ {kw}')
 
         if bp.slot_targets:
             parts.append(f'<br/><br/><b style="color:{TEXT_GOLD};">Target Affixes by Slot:</b>')
@@ -1400,109 +1317,6 @@ class AdvisorMainWindow(QWidget):
         layout.addWidget(card, 1)
         return page
 
-    def _build_logs_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 10, 0, 0)
-
-        card = QFrame()
-        card.setObjectName("SectionCard")
-        c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(16, 14, 16, 14)
-        c_lay.setSpacing(10)
-
-        header_row = QHBoxLayout()
-        title = QLabel("Live Activity & Diagnostic Logs")
-        title.setObjectName("SectionTitle")
-        header_row.addWidget(title)
-        header_row.addStretch(1)
-
-        clear_btn = QPushButton("Clear")
-        clear_btn.setToolTip("Clear the live log view")
-        clear_btn.clicked.connect(lambda: self._log_view.clear())
-        header_row.addWidget(clear_btn)
-
-        open_btn = QPushButton("Open app.log ↗")
-        open_btn.setToolTip(f"Open {LOG_FILE_PATH}")
-        open_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_FILE_PATH)))
-        )
-        header_row.addWidget(open_btn)
-        c_lay.addLayout(header_row)
-
-        info = QLabel(
-            f"Real-time F5 scan activity, Gemini AI latency/errors, and crash diagnostics. "
-            f"Also saved automatically to {LOG_FILE_PATH.name}."
-        )
-        info.setObjectName("MutedText")
-        info.setWordWrap(True)
-        c_lay.addWidget(info)
-
-        self._log_view = QPlainTextEdit()
-        self._log_view.setReadOnly(True)
-        self._log_view.setMaximumBlockCount(500)
-        self._log_view.setPlaceholderText("Waiting for events... Press F5 in Path of Exile 2 to inspect an item.")
-        self._log_view.setStyleSheet(
-            "QPlainTextEdit { "
-            "background-color: #110E0B; "
-            "color: #D8CBB8; "
-            "border: 1px solid #3D3123; "
-            "border-radius: 3px; "
-            "padding: 8px; "
-            "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-            "font-size: 11px; "
-            "}"
-        )
-        c_lay.addWidget(self._log_view, 1)
-
-        layout.addWidget(card, 1)
-        return page
-
-    def append_log(self, line: str) -> None:
-        if hasattr(self, "_log_view"):
-            self._log_view.appendPlainText(line)
-
-    def update_live_zone(
-        self, zone: str, area_level: int, deaths_in_zone: int, log_detected: bool
-    ) -> None:
-        if not log_detected:
-            self._char_line_zone.setText("✓ Live zone (Client.txt): not found — set path in Settings if needed")
-            return
-        lvl_txt = f" (Area Lvl {area_level})" if area_level > 0 else ""
-        deaths_txt = f" · Deaths here: {deaths_in_zone}" if deaths_in_zone > 0 else ""
-        self._char_line_zone.setText(f"✓ Live zone: {zone or '—'}{lvl_txt}{deaths_txt}")
-
-    def _update_vendor_regex_preview(self) -> None:
-        if not hasattr(self, "_vendor_preset_combo"):
-            return
-        preset = self._vendor_preset_combo.currentData() or "smart"
-        regex = generate_vendor_search(self._current_profile, self._current_gear, preset=preset)
-        self._vendor_regex_edit.setText(regex)
-        self._vendor_copy_lbl.setText(f"{len(regex)}/50")
-
-    def _copy_vendor_regex(self) -> None:
-        text = self._vendor_regex_edit.text().strip()
-        if not text:
-            return
-        cb = QGuiApplication.clipboard()
-        if cb is not None:
-            cb.setText(text)
-        self._vendor_copy_lbl.setStyleSheet(f"color: {ACCENT_GREEN};")
-        self._vendor_copy_lbl.setText(f"✓ Copied ({len(text)}/50)")
-
-    def _track_worker(self, worker: QThread) -> None:
-        self._active_workers.add(worker)
-        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
-
-    def _cleanup_worker(self, worker: QThread) -> None:
-        self._active_workers.discard(worker)
-        worker.deleteLater()
-
-    def wait_for_workers(self, timeout_ms: int = 500) -> None:
-        for worker in list(self._active_workers):
-            if worker.isRunning():
-                worker.wait(timeout_ms)
-
     def _make_key_combo(self) -> QComboBox:
         combo = QComboBox()
         combo.addItems(SINGLE_KEY_OPTIONS)
@@ -1532,17 +1346,31 @@ class AdvisorMainWindow(QWidget):
         self._provider_combo.setFixedWidth(180)
         form.addRow("AI Provider:", self._provider_combo)
 
+        initial_models = load_cached_gemini_models()
+
         self._model_combo = QComboBox()
         self._model_combo.setEditable(True)
-        self._model_combo.addItems(GEMINI_MODEL_OPTIONS)
-        self._model_combo.setFixedWidth(240)
+        self._model_combo.addItems(rank_models_for_primary(initial_models))
+        self._model_combo.setFixedWidth(260)
         form.addRow("AI Model:", self._model_combo)
+
+        key_row_widget = QWidget()
+        key_row = QHBoxLayout(key_row_widget)
+        key_row.setContentsMargins(0, 0, 0, 0)
+        key_row.setSpacing(8)
 
         self._gemini_key_edit = QLineEdit()
         self._gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._gemini_key_edit.setPlaceholderText("Paste your personal GEMINI_API_KEY (saved to .env)")
-        self._gemini_key_edit.setFixedWidth(320)
-        form.addRow("Gemini API Key:", self._gemini_key_edit)
+        self._gemini_key_edit.setFixedWidth(300)
+        key_row.addWidget(self._gemini_key_edit)
+
+        self._refresh_models_btn = QPushButton("Refresh Models ↻")
+        self._refresh_models_btn.setToolTip("Query Gemini API for models available on this API key")
+        self._refresh_models_btn.clicked.connect(lambda: self.refresh_gemini_models(silent=False))
+        key_row.addWidget(self._refresh_models_btn)
+        key_row.addStretch(1)
+        form.addRow("Gemini API Key:", key_row_widget)
 
         self._pos_combo = QComboBox()
         self._pos_combo.addItems(["top_right", "top_left", "near_cursor"])
@@ -1568,12 +1396,79 @@ class AdvisorMainWindow(QWidget):
         self._startup_win_cb = QCheckBox("Open Advisor window automatically on startup")
         c_lay.addWidget(self._startup_win_cb)
 
+        # ---- Debug & AI Judge (LLM-as-a-Judge) ----
+        judge_box = QFrame()
+        judge_box.setStyleSheet(
+            "QFrame { background-color: #15110E; border: 1px solid #3D3123; border-radius: 3px; }"
+        )
+        j_lay = QVBoxLayout(judge_box)
+        j_lay.setContentsMargins(12, 10, 12, 10)
+        j_lay.setSpacing(8)
+
+        j_title = QLabel("Debug & AI Judge")
+        j_title.setStyleSheet(f"color: {TEXT_GOLD}; font-weight: 700; font-size: 12px; border: none;")
+        j_lay.addWidget(j_title)
+
+        j_mode_row = QHBoxLayout()
+        j_mode_row.setSpacing(10)
+        j_mode_lbl = QLabel("Verification Mode:")
+        j_mode_lbl.setStyleSheet("border: none;")
+        j_mode_row.addWidget(j_mode_lbl)
+
+        self._ai_judge_mode_combo = QComboBox()
+        self._ai_judge_mode_combo.addItem("Off", "off")
+        self._ai_judge_mode_combo.addItem("Offline Recorder only (recommended — 0 API calls in-game)", "recorder")
+        self._ai_judge_mode_combo.addItem("Live AI Judge in-game", "live")
+        self._ai_judge_mode_combo.setFixedWidth(360)
+        self._ai_judge_mode_combo.setToolTip(
+            "Offline Recorder saves interesting scans to logs/scan_history.jsonl at 0 API cost "
+            "for batch verification via scripts/batch_judge.py. Live AI Judge verifies in-game in real time."
+        )
+        j_mode_row.addWidget(self._ai_judge_mode_combo)
+        j_mode_row.addStretch(1)
+        j_lay.addLayout(j_mode_row)
+
+        j_row = QHBoxLayout()
+        j_row.setSpacing(10)
+        j_model_lbl = QLabel("AI Judge Model:")
+        j_model_lbl.setStyleSheet("border: none;")
+        j_row.addWidget(j_model_lbl)
+
+        self._ai_judge_model_combo = QComboBox()
+        self._ai_judge_model_combo.setEditable(True)
+        self._ai_judge_model_combo.addItems(rank_models_for_judge(initial_models))
+        self._ai_judge_model_combo.setFixedWidth(240)
+        j_row.addWidget(self._ai_judge_model_combo)
+
+        self._anomalies_count_lbl = QLabel("")
+        self._anomalies_count_lbl.setObjectName("MutedText")
+        self._anomalies_count_lbl.setStyleSheet("border: none;")
+        j_row.addWidget(self._anomalies_count_lbl)
+
+        j_row.addStretch(1)
+
+        open_anom_btn = QPushButton("Open Anomalies Log ↗")
+        open_anom_btn.setToolTip(f"Open {ANOMALIES_LOG_PATH}")
+        open_anom_btn.clicked.connect(self._open_anomalies_log)
+        j_row.addWidget(open_anom_btn)
+        j_lay.addLayout(j_row)
+
+        c_lay.addWidget(judge_box)
+
         btn_row = QHBoxLayout()
         save_btn = QPushButton("Save Settings")
         save_btn.clicked.connect(self._save_settings)
         btn_row.addWidget(save_btn)
 
+        self._test_conn_btn = QPushButton("Test Connection ⚡")
+        self._test_conn_btn.setToolTip(
+            "Send a real 1-token ping to AI Model (and AI Judge Model if enabled)"
+        )
+        self._test_conn_btn.clicked.connect(self._test_gemini_connection)
+        btn_row.addWidget(self._test_conn_btn)
+
         self._settings_feedback = QLabel("")
+        self._settings_feedback.setWordWrap(True)
         btn_row.addWidget(self._settings_feedback, 1)
         c_lay.addLayout(btn_row)
         c_lay.addStretch(1)
@@ -1598,9 +1493,10 @@ class AdvisorMainWindow(QWidget):
         header_row.addWidget(title)
         header_row.addStretch(1)
 
+        self._log_view = QPlainTextEdit()
         clear_btn = QPushButton("Clear")
         clear_btn.setToolTip("Clear the live log view")
-        clear_btn.clicked.connect(lambda: self._log_view.clear())
+        clear_btn.clicked.connect(self._log_view.clear)
         header_row.addWidget(clear_btn)
 
         open_btn = QPushButton("Open app.log ↗")
@@ -1619,7 +1515,6 @@ class AdvisorMainWindow(QWidget):
         info.setWordWrap(True)
         c_lay.addWidget(info)
 
-        self._log_view = QPlainTextEdit()
         self._log_view.setReadOnly(True)
         self._log_view.setMaximumBlockCount(500)
         self._log_view.setPlaceholderText("Waiting for events... Press F5 in Path of Exile 2 to inspect an item.")
@@ -1656,7 +1551,12 @@ class AdvisorMainWindow(QWidget):
     def _update_vendor_regex_preview(self) -> None:
         if not hasattr(self, "_vendor_preset_combo"):
             return
-        preset = self._vendor_preset_combo.currentData() or "smart"
+        raw_preset = self._vendor_preset_combo.currentData()
+        preset: VendorPreset = (
+            raw_preset
+            if raw_preset in ("smart", "res", "weapon", "boots", "defence")
+            else "smart"
+        )
         regex = generate_vendor_search(self._current_profile, self._current_gear, preset=preset)
         self._vendor_regex_edit.setText(regex)
         self._vendor_copy_lbl.setText(f"{len(regex)}/50")
@@ -1947,6 +1847,18 @@ class AdvisorMainWindow(QWidget):
         self._log_path_edit.setText(self._config.poe2_log_path)
         self._dev_mode_cb.setChecked(self._config.dev_mode)
         self._startup_win_cb.setChecked(self._config.overlay.open_window_on_startup)
+        eff_mode = (
+            self._config.ai_judge_mode
+            if self._config.ai_judge_mode in ("recorder", "live")
+            else ("live" if self._config.ai_judge_enabled else "off")
+        )
+        mode_idx = self._ai_judge_mode_combo.findData(eff_mode)
+        if mode_idx >= 0:
+            self._ai_judge_mode_combo.setCurrentIndex(mode_idx)
+        self._ai_judge_model_combo.setCurrentText(self._config.ai_judge_model)
+        self._anomaly_count_cache = count_anomalies()
+        self._pending_scans_cache = count_unjudged_scans()
+        self._refresh_judge_counters_label()
 
         self._opacity_slider.blockSignals(True)
         self._opacity_slider.setValue(int(round(self._config.overlay.window_opacity * 100)))
@@ -2003,51 +1915,240 @@ class AdvisorMainWindow(QWidget):
         self._config.poe2_log_path = self._log_path_edit.text().strip()
         self._config.dev_mode = self._dev_mode_cb.isChecked()
         self._config.overlay.open_window_on_startup = self._startup_win_cb.isChecked()
+        chosen_mode = str(self._ai_judge_mode_combo.currentData() or "off")
+        self._config.ai_judge_mode = chosen_mode  # type: ignore[assignment]
+        self._config.ai_judge_enabled = chosen_mode == "live"
+        self._config.ai_judge_model = (
+            self._ai_judge_model_combo.currentText().strip() or "gemini-2.5-pro"
+        )
+        if chosen_mode != "off":
+            ensure_anomalies_log()
+            ensure_scan_history_log()
         self._config.save()
 
         key_val = self._gemini_key_edit.text().strip()
-        if key_val != get_gemini_api_key():
+        key_changed = key_val != get_gemini_api_key()
+        if key_changed:
             save_gemini_api_key(key_val)
 
         self._sync_ui_from_config()
-        self._settings_feedback.setStyleSheet(f"color: {ACCENT_GREEN};")
-        self._settings_feedback.setText("✓ Settings & API key saved.")
+
+        warnings: list[str] = []
+        if self._verified_gemini_models and self._config.ai.provider == "gemini":
+            if self._config.ai.model not in self._verified_gemini_models:
+                best = pick_best_replacement(
+                    self._config.ai.model, self._verified_gemini_models, for_judge=False
+                )
+                warnings.append(
+                    f"AI Model '{self._config.ai.model}' not in API list (recommended: '{best}')"
+                )
+            if (
+                self._config.ai_judge_enabled
+                and self._config.ai_judge_model not in self._verified_gemini_models
+            ):
+                best_j = pick_best_replacement(
+                    self._config.ai_judge_model, self._verified_gemini_models, for_judge=True
+                )
+                warnings.append(
+                    f"AI Judge '{self._config.ai_judge_model}' not in API list (recommended: '{best_j}')"
+                )
+
+        if warnings:
+            self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._settings_feedback.setText("⚠ Saved, but " + "; ".join(warnings) + ".")
+        else:
+            self._settings_feedback.setStyleSheet(f"color: {ACCENT_GREEN};")
+            self._settings_feedback.setText("✓ Settings & API key saved.")
+
         self.config_updated.emit(self._config)
+        if key_changed and key_val:
+            self.refresh_gemini_models(api_key=key_val, silent=False)
+
+    def refresh_gemini_models(
+        self, api_key: str | None = None, silent: bool = False
+    ) -> None:
+        """Query Gemini API in a background QThread to populate available models."""
+        key = (
+            api_key
+            if api_key is not None
+            else (self._gemini_key_edit.text().strip() or get_gemini_api_key())
+        )
+        if not key:
+            if not silent:
+                self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+                self._settings_feedback.setText("⚠ Enter your Gemini API Key first to refresh models.")
+            return
+
+        if hasattr(self, "_refresh_models_btn"):
+            self._refresh_models_btn.setEnabled(False)
+        if not silent:
+            self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._settings_feedback.setText("Refreshing available Gemini models...")
+
+        worker = _ModelDiscoveryWorker(api_key=key, timeout_seconds=5.0)
+        worker.finished_ok.connect(
+            lambda models, from_api: self._on_models_discovered(models, from_api, silent=silent)
+        )
+        worker.failed.connect(lambda err: self._on_models_discovery_failed(err, silent=silent))
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_models_discovered(
+        self, models: list[str], from_api: bool, silent: bool = False
+    ) -> None:
+        if hasattr(self, "_refresh_models_btn"):
+            self._refresh_models_btn.setEnabled(True)
+        switches = self.apply_discovered_models(models, from_api=from_api)
+        if switches:
+            self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._settings_feedback.setText(
+                "⚠ " + "; ".join(switches) + " — click Save Settings to persist."
+            )
+        elif not silent:
+            if from_api:
+                self._settings_feedback.setStyleSheet(f"color: {ACCENT_GREEN};")
+                self._settings_feedback.setText(
+                    f"✓ Loaded {len(models)} available Gemini models from your API key."
+                )
+            else:
+                self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+                self._settings_feedback.setText(
+                    "⚠ Could not reach Gemini API — using cached model list."
+                )
+
+    def _on_models_discovery_failed(self, err: str, silent: bool = False) -> None:
+        if hasattr(self, "_refresh_models_btn"):
+            self._refresh_models_btn.setEnabled(True)
+        if not silent:
+            self._settings_feedback.setStyleSheet(f"color: {ACCENT_RED};")
+            self._settings_feedback.setText(f"⚠ Model refresh failed: {err}")
+
+    def _test_gemini_connection(self) -> None:
+        key = self._gemini_key_edit.text().strip() or get_gemini_api_key()
+        if not key:
+            self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+            self._settings_feedback.setText("⚠ Enter your Gemini API Key first to test connection.")
+            return
+
+        primary = self._model_combo.currentText().strip() or self._config.ai.model
+        judge = (
+            self._ai_judge_model_combo.currentText().strip() or self._config.ai_judge_model
+            if str(self._ai_judge_mode_combo.currentData() or "off") != "off"
+            else None
+        )
+        self._test_conn_btn.setEnabled(False)
+        self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
+        target_desc = f"{primary} + Judge ({judge})" if judge else primary
+        self._settings_feedback.setText(f"Testing connection to {target_desc}...")
+
+        worker = _ModelConnectionTestWorker(
+            api_key=key,
+            primary_model=primary,
+            judge_model=judge,
+        )
+        worker.finished_test.connect(self._on_connection_test_done)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_connection_test_done(self, all_ok: bool, summary: str) -> None:
+        if hasattr(self, "_test_conn_btn"):
+            self._test_conn_btn.setEnabled(True)
+        self._settings_feedback.setStyleSheet(
+            f"color: {ACCENT_GREEN if all_ok else ACCENT_RED};"
+        )
+        self._settings_feedback.setText(summary)
+
+    def apply_discovered_models(self, models: list[str], from_api: bool = True) -> list[str]:
+        """Repopulate AI Model & AI Judge Model dropdowns, preserving or auto-replacing deprecated IDs."""
+        if not models:
+            return []
+        if from_api:
+            self._verified_gemini_models = list(models)
+
+        primary_list = rank_models_for_primary(models)
+        judge_list = rank_models_for_judge(models)
+        cur_primary = self._model_combo.currentText().strip() or self._config.ai.model
+        cur_judge = self._ai_judge_model_combo.currentText().strip() or self._config.ai_judge_model
+
+        self._model_combo.blockSignals(True)
+        self._model_combo.clear()
+        self._model_combo.addItems(primary_list)
+        self._model_combo.blockSignals(False)
+
+        self._ai_judge_model_combo.blockSignals(True)
+        self._ai_judge_model_combo.clear()
+        self._ai_judge_model_combo.addItems(judge_list)
+        self._ai_judge_model_combo.blockSignals(False)
+
+        switches: list[str] = []
+        if from_api and cur_primary not in models:
+            rep = pick_best_replacement(cur_primary, models, for_judge=False) or primary_list[0]
+            self._model_combo.setCurrentText(rep)
+            switches.append(f"AI Model '{cur_primary}' not available — switched to '{rep}'")
+        else:
+            self._model_combo.setCurrentText(cur_primary)
+
+        if from_api and cur_judge not in models:
+            rep_j = pick_best_replacement(cur_judge, models, for_judge=True) or judge_list[0]
+            self._ai_judge_model_combo.setCurrentText(rep_j)
+            switches.append(f"AI Judge '{cur_judge}' not available — switched to '{rep_j}'")
+        else:
+            self._ai_judge_model_combo.setCurrentText(cur_judge)
+
+        return switches
+
+    def _refresh_judge_counters_label(self) -> None:
+        if hasattr(self, "_anomalies_count_lbl"):
+            pending = getattr(self, "_pending_scans_cache", 0)
+            anom = getattr(self, "_anomaly_count_cache", 0)
+            self._anomalies_count_lbl.setText(f"Pending scans: {pending}  •  Anomalies: {anom}")
+
+    def update_anomaly_count(self, count: int) -> None:
+        self._anomaly_count_cache = count
+        self._refresh_judge_counters_label()
+
+    def update_pending_scans_count(self, count: int) -> None:
+        self._pending_scans_cache = count
+        self._refresh_judge_counters_label()
+
+    def _open_anomalies_log(self) -> None:
+        target = ensure_anomalies_log()
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _on_opacity_changed(self, value: int) -> None:
         op = value / 100.0
         self.setWindowOpacity(op)
         self._config.overlay.window_opacity = op
-        self._config.save()
+        self._save_cfg_timer.start()
 
     # ---------------- Frameless Dragging ----------------
 
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+    def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 44:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
         else:
             super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+    def mouseMoveEvent(self, event) -> None:
         if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
         else:
             super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+    def mouseReleaseEvent(self, event) -> None:
         self._drag_pos = None
         super().mouseReleaseEvent(event)
 
-    def resizeEvent(self, event) -> None:  # type: ignore[override]
+    def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self.isVisible():
             self._config.overlay.window_width = self.width()
             self._config.overlay.window_height = self.height()
-            self._config.save()
+            self._save_cfg_timer.start()
 
-    def nativeEvent(self, eventType, message):  # type: ignore[override]
+    def nativeEvent(self, eventType, message):
         """Allow native Windows edge/corner resizing on our frameless gothic window (DPI-safe)."""
         if IS_WINDOWS and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))

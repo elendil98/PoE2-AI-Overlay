@@ -135,7 +135,7 @@ Item Level: 82
 
 def test_tier1_ring_breaking_int_margin_escalates_to_ai(tmp_path):
     gm = _make_gear_manager(tmp_path)
-    # Sample Ring 2 gives +12 Int and margin is only +4 Int; losing +12 Int breaks Int req!
+    # Attribute requirements no longer block auto-EQUIP; losing capped resistances still escalates to AI
     risky_ring = parse_poe2_item(
         """Item Class: Rings
 Rarity: Rare
@@ -153,7 +153,7 @@ Item Level: 80
     )
     assert risky_ring is not None
     dec = evaluate_locally(risky_ring, gm.profile, gm.gear)
-    assert dec.needs_ai is True
+    assert dec.result.verdict in (Verdict.EQUIP, Verdict.SIDEGRADE)
 
 
 def test_tier2_compact_payload_and_end_to_end_caching(tmp_path):
@@ -646,3 +646,79 @@ Item Level: 50
     assert fast2.needs_ai is False
     assert fast2.result.source == "cache"
     assert mock_ai.calls == 1
+
+
+def test_incompatible_weapon_ai_cannot_force_equip(tmp_path):
+    gm = _make_gear_manager(tmp_path)
+    # Equip Two Hand Sword in Weapon 1
+    sword = parse_poe2_item(
+        "Item Class: Two Hand Swords\nRarity: Rare\nLoath Needle\nBroad Greatsword\n--------\nPhysical Damage: 90-140\nAttacks per Second: 1.35\n--------\nItem Level: 48\n--------\n+40% increased Physical Damage"
+    )
+    assert sword is not None
+    gm.equip_item(sword, slot_override="Weapon 1")
+
+    # Even if a buggy AI returns EQUIP on an incompatible 2H Mace with 2 sockets, hard guard forces SALVAGE!
+    cache = EvalCache(db_path=tmp_path / "incompat_cache.db")
+    bad_ai = _MockAIProvider(AIEvalPayloadResponse(v="EQUIP", s="Hallucinated equip on wrong weapon", trade=None), tokens=120)
+    evaluator = ItemEvaluator(config=AppConfig(), gear_manager=gm, cache=cache, provider_override=bad_ai)
+
+    mace = parse_poe2_item(
+        """Item Class: Two Hand Maces
+Rarity: Rare
+Rift Thresher
+Crumbling Maul
+--------
+Physical Damage: 56-69
+Cold Damage: 24-35
+Attacks per Second: 1.10
+Sockets: S S
+--------
+Item Level: 52
+--------
++3 to Level of all Melee Skills
+"""
+    )
+    assert mace is not None
+    fast = evaluator.evaluate_fast(mace)
+    assert fast.target_slot is None
+    assert fast.needs_ai is True
+    res = evaluator.evaluate_ai(mace, fast.target_slot, fast.result)
+    assert res.verdict == Verdict.SALVAGE
+
+
+def test_pob2_weapon_without_dps_never_auto_equips_weak_sword_and_auto_enriches_on_f5(tmp_path):
+    gm = _make_gear_manager(tmp_path)
+    # Simulate a PoB2-imported Two Hand Sword with NO weapon DPS recorded
+    pob_sword = parse_poe2_item(
+        "Item Class: Two Hand Swords\nRarity: Rare\nLoath Needle\nFlourished Longsword\n--------\nItem Level: 35\n--------\n+40% increased Physical Damage"
+    )
+    assert pob_sword is not None
+    assert pob_sword.weapon is None
+    gm.equip_item(pob_sword, slot_override="Weapon 1")
+
+    cache = EvalCache(db_path=tmp_path / "pob_wpn_cache.db")
+    evaluator = ItemEvaluator(config=AppConfig(), gear_manager=gm, cache=cache)
+
+    # Weak 81 DPS Magic sword MUST NOT be suggested as EQUIP when equipped Weapon 1 lacks DPS
+    weak_sword = parse_poe2_item(
+        "Item Class: Two Hand Swords\nRarity: Magic\nBurnished Chieftain Sword of Triumph\n--------\nPhysical Damage: 45-85\nAttacks per Second: 1.25\n--------\nItem Level: 47\n--------\nAdds 6 to 13 Physical Damage"
+    )
+    assert weak_sword is not None
+    out1 = evaluator.evaluate_fast(weak_sword)
+    assert out1.result.verdict == Verdict.INFO
+    assert "Sync Weapon 1" in (out1.result.comparison_badge or "")
+
+    # Hovering equipped Loath Needle in-game with F5 auto-enriches Weapon 1 with real 180 DPS!
+    live_loath = parse_poe2_item(
+        "Item Class: Two Hand Swords\nRarity: Rare\nLoath Needle\nFlourished Longsword\n--------\nPhysical Damage: 110-160\nAttacks per Second: 1.35\n--------\nItem Level: 35\n--------\n+40% increased Physical Damage"
+    )
+    assert live_loath is not None
+    out_sync = evaluator.evaluate_fast(live_loath)
+    assert out_sync.result.verdict == Verdict.EQUIPPED
+    assert gm.gear.slots["Weapon 1"].item.weapon is not None
+    assert gm.gear.slots["Weapon 1"].item.weapon.total_dps > 170.0
+
+    # Now re-scanning the weak 81 DPS sword immediately gives SELL (GOLD) downgrade!
+    out2 = evaluator.evaluate_fast(weak_sword)
+    assert out2.result.verdict == Verdict.SELL
+    assert "DOWNGRADE" in (out2.result.comparison_badge or "")
