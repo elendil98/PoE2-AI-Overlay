@@ -1,0 +1,34 @@
+{
+  "28492": {
+    "name": "Iron Reflexes",
+    "effect": "Converts all Evasion Rating to Armour"
+  },
+  "56349": {
+    "name": "Chaos Inoculation",
+    "effect": "Maximum Life is 1; Immune to Chaos Damage and Bleeding"
+  },
+  "45918": {
+    "name": "Mind Over Matter",
+    "effect": "All Damage is taken from Mana before Life"
+  },
+  "57513": {
+    "name": "Eldritch Battery",
+    "effect": "Convert 100% of maximum Energy Shield to maximum Mana"
+  },
+  "32349": {
+    "name": "Giant's Blood",
+    "effect": "You can wield Two-Handed Axes, Maces and Swords in one hand"
+  },
+  "44017": {
+    "name": "Resolute Technique",
+    "effect": "Accuracy Rating is Doubled; Never deal Critical Hits"
+  },
+  "51749": {
+    "name": "Blood Magic",
+    "effect": "You have no Mana; Skill Mana Costs Converted to Life Costs"
+  },
+  "14540": {
+    "name": "Unwavering Stance",
+    "effect": "Cannot be Light Stunned"
+  }
+}

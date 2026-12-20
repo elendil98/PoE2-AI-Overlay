@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local runtime data
+.env
+data/config.json
+data/build_profile.json
+data/equipped_gear.json
+data/profiles/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/gemini_models_cache.json
+data/character_snapshot.json
+data/poe2_notables.json
+data/fuzz_corpus_cache.json
+data/*.log
+data/*.log.*
+data/*.corrupt.bak
+logs/
+
+# Local reference / release build outputs
+release/dist/
