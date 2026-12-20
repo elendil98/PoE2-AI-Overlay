@@ -1405,8 +1405,13 @@ class AdvisorMainWindow(QWidget):
             rl.addWidget(rm_btn)
             self._refs_layout.addWidget(row_frame)
 
+    def _resolve_gemini_api_key(self) -> str:
+        """Read GEMINI_API_KEY from the Settings input first, then fall back to env/.env."""
+        ui_key = self._gemini_key_edit.text().strip() if hasattr(self, "_gemini_key_edit") else ""
+        return ui_key or get_gemini_api_key()
+
     def _start_build_search(self) -> None:
-        api_key = get_gemini_api_key()
+        api_key = self._resolve_gemini_api_key()
         if not api_key:
             self._search_status.setStyleSheet(f"color: {ACCENT_RED};")
             self._search_status.setText("⚠ Add your Gemini API Key in Settings first.")
@@ -1558,7 +1563,7 @@ class AdvisorMainWindow(QWidget):
         self._traits_box.show()
 
     def _start_blueprint_synthesis(self, use_custom_traits: bool = False) -> None:
-        api_key = get_gemini_api_key()
+        api_key = self._resolve_gemini_api_key()
         if not api_key:
             self._synth_status.setStyleSheet(f"color: {ACCENT_RED};")
             self._synth_status.setText("⚠ Add your Gemini API Key in Settings first.")
@@ -2608,7 +2613,7 @@ class AdvisorMainWindow(QWidget):
         key = (
             api_key
             if api_key is not None
-            else (self._gemini_key_edit.text().strip() or get_gemini_api_key())
+            else self._resolve_gemini_api_key()
         )
         if not key:
             if not silent:
@@ -2661,7 +2666,7 @@ class AdvisorMainWindow(QWidget):
             self._settings_feedback.setText(f"⚠ Model refresh failed: {err}")
 
     def _test_gemini_connection(self) -> None:
-        key = self._gemini_key_edit.text().strip() or get_gemini_api_key()
+        key = self._resolve_gemini_api_key()
         if not key:
             self._settings_feedback.setStyleSheet(f"color: {ACCENT_AMBER};")
             self._settings_feedback.setText("⚠ Enter your Gemini API Key first to test connection.")
@@ -2768,7 +2773,7 @@ class AdvisorMainWindow(QWidget):
             config=self._config,
             profile=profile,
             blueprint=blueprint,
-            gemini_api_key_set=bool(get_gemini_api_key()),
+            gemini_api_key_set=bool(self._resolve_gemini_api_key()),
             target_node_ids=self._target_node_ids or None,
             quest_rewards_set=q_set,
             quest_rewards_detail=q_detail,
@@ -2995,7 +3000,7 @@ class AdvisorMainWindow(QWidget):
             self._prog_roadmap_lbl.setText("⚠ Sync your character & target build first.")
             self._prog_roadmap_lbl.show()
             return
-        api_key = get_gemini_api_key()
+        api_key = self._resolve_gemini_api_key()
         if not api_key:
             self._prog_roadmap_lbl.setStyleSheet(f"color: {ACCENT_RED}; font-size: 10.5px; border: none;")
             self._prog_roadmap_lbl.setText("⚠ Configure your Gemini API Key in Settings first.")

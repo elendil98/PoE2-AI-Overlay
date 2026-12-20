@@ -61,12 +61,18 @@ def load_class_skills() -> dict[str, list[str]]:
 
 
 def get_gemini_api_key() -> str:
-    return os.environ.get("GEMINI_API_KEY", "").strip()
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key and ENV_FILE_PATH.exists():
+        # Re-read .env next to the executable if os.environ was cleared or not yet populated.
+        load_dotenv(ENV_FILE_PATH, override=False)
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+    return key
 
 
 def save_gemini_api_key(api_key: str) -> None:
     cleaned = api_key.strip()
     os.environ["GEMINI_API_KEY"] = cleaned
+    ENV_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not ENV_FILE_PATH.exists():
         ENV_FILE_PATH.write_text("", encoding="utf-8")
     set_key(str(ENV_FILE_PATH), "GEMINI_API_KEY", cleaned)
